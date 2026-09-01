@@ -11,12 +11,15 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 ## 決定
 
 - CSR のみの SPA にする。SSR / RSC / server function は廃止する。
-- UI が読む正本は IndexedDB とし、その上に TanStack DB collection をハイドレートして描画する。
+- UI が読む正本は IndexedDB とし、その上に TanStack DB collection をハイドレートして描画する。UI は IDB を直接読まない。
 - ミューテーションは既存の usecase をブラウザ内で実行し、entity の書き込みと outbox への追記を同一 IDB トランザクションで行う。
-- outbox はリーダータブの relay ループが同期サーバーへ送る。サーバーは同じ domain / application コードで event を適用し、他クライアントへ配信する。
-- 同期は state-based とする。サーバーは aggregate ごとの最新 snapshot と単調増加の `sync_seq` を持ち、クライアントは snapshot を取り込んで自分の pending event をその上にリベースする。
+- outbox はリーダータブの relay ループが同期サーバーへ送る。サーバーは同じ domain コードで event を適用し、他クライアントへ配信する。
+- 同期は state-based とする。サーバーは aggregate ごとの最新 snapshot と単調増加の `sync_seq` を持つ。クライアントは行ごとに `syncSeq`、全体に `cursor` を持ち、snapshot を取り込んで自分の pending event をその上にリベースする。
+- 競合の意味論は domain の純粋関数 `applyTodoEvent` が決める。同期層は順序と配送だけを担う。
+- 同期サーバーは単一プロセス・単一ライターで動かす。水平スケールはスコープ外。
 - タブ間の変更通知は BroadcastChannel で行う。IndexedDB は永続化のみを共有する。
-- hexagonal 構成と UoW・outbox・port 群を維持する。`TodoRepository` / `OutboxRepository` / `UnitOfWorkContext` / `EventDispatchOutcome` には同期に必要な操作を追加する。
+- IndexedDB は workspace ごとに分離する。
+- hexagonal 構成と UoW・outbox・port 群を維持し、同期に必要な操作を port に追加する。
 
 ## 対応表
 
@@ -27,10 +30,12 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 | トランザクションキュー | Outbox + `processOutboxEvents` | outbox を IDB に置き、relay をリーダータブで回す |
 | 楽観的ミューテーション | `useOptimistic` 三層構成 | TanStack DB `createOptimisticAction` + ローカル書き込み |
 | 衝突検知 | `Version` (OCC) | サーバー内部の並行リクエスト同士の整合性にのみ使う。クライアント間の競合は意図のリベースで解く |
-| ID のクライアント採番 | `IdGenerator` port | `uuid` の `v7` をブラウザでそのまま使う（`validate` は UUIDv7 パターン） |
-| MobX オブジェクトプール | なし | TanStack DB collection + 行単位の live query |
+| ID のクライアント採番 | `IdGenerator` port | `uuid` の `v7` をブラウザでそのまま使う |
+| MobX オブジェクトプール（プロパティ単位の observable） | なし | TanStack DB collection + 行単位の live query |
 | 冪等な消費 | `IdempotencyStore` port | サーバーの `processed_events` で event id による重複排除 |
-| Sync engine のロールバック | なし | `rejected` 応答に同梱された snapshot を `applyRemoteChange` で適用 |
+| Sync engine のロールバック | なし | `rejected` 応答に同梱された `SyncChange` を `applyRemoteChange` で適用 |
+| 認証のショートカット | なし | セッション検証ではなく `meta.cursor` の有無で描画可否を決める。`401` は最初の同期リクエストで受ける |
+| Web Worker 上の sync engine | なし | 採用しない。`adapters/indexeddb/` と `application/sync/` は DOM 非依存に保ち、後から worker へ移せる構造にする |
 
 ## 残す・消す・新設
 
@@ -46,20 +51,67 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 ### 消す
 
 - `apps/web/app/server.*.ts`、`apps/web/app/worker/`
-- `apps/web/app/presentation/` のうち server function 前提のもの（`serverAction.ts`、`errorResponseMiddleware.ts`、`appServerErrorAdapter.ts`、`head.ts`）
+- `apps/web/app/presentation/` のうち server function 前提のもの（`serverAction.ts`、`errorResponseMiddleware.ts`、`appServerErrorAdapter.ts`、`head.ts`、`pagination.ts`）
 - `apps/web/app/components/todo/**/action.ts`、`routes/todo/-action.tsx`、`TodoList`（RSC）
 - `packages/core/src/application/di/containerStore.ts`
+- `packages/core/src/application/todo/listTodos.ts`、`TodoRepository.findPage`、`domain/common/pagination.ts`
+- `packages/core/src/config.ts` と `AppConfig`（SSR head 用）
 - `@tanstack/react-start`、`@vitejs/plugin-rsc` への依存
 
 ### 新設
 
-- `packages/core/src/adapters/indexeddb/` — `client`（`idb` ラッパーとスキーマ / upgrade）、`todoRepository`、`outboxRepository`、`syncMetaRepository`（cursor・leader heartbeat）、`unitOfWork`
-- `packages/core/src/application/sync/` — `SyncGateway` port、`applyEvent`（サーバーの適用とクライアントのリベースで共有）、`applyRemoteChange`、`bootstrap`、relay 起動関数
-- `packages/core/src/application/di/browser.ts` — ブラウザ用コンテナ
+- `packages/core/src/domain/todo/applyEvent.ts` — `TodoTombstone`、`TodoState`、`applyTodoEvent`
+- `packages/core/src/adapters/indexeddb/` — `client`（`idb` ラッパーとスキーマ / upgrade）、`todoRepository`、`outboxRepository`、`syncMetaRepository`、`unitOfWork`
+- `packages/core/src/application/sync/` — `gateway`（`SyncGateway` port、`SyncChange`）、`applyPushedEvent`（サーバー側の適用）、`applyRemoteChange`、`bootstrap`、`relayDispatcher`（`SyncGateway.push` を `EventDispatcher` に写す）
+- `packages/core/src/application/di/browser.ts` — `BrowserContainer`
 - `packages/core/src/application/di/syncServer.ts` — 同期サーバー用コンテナ（`serverNode.ts` を改名・縮小）
 - `apps/web/app/store/` — TanStack DB collection、custom sync（IDB → collection）、optimistic action
-- `apps/web/app/sync/` — リーダー選出、BroadcastChannel、relay 起動、接続状態の公開
+- `apps/web/app/sync/` — `LeaderLock` / `TabChannel` port とその Web Locks / BroadcastChannel 実装、relay runner、接続状態の公開
 - `apps/sync-server/` — Hono + `@hono/node-server` の同期サーバー
+
+### コンテナ
+
+- `RequestContainer` から `config` を外す。
+- `RelayContainer = SharedDeps & { outboxRepository }` を切り出し、`processOutboxEvents` と `pruneOutbox` はこれを受け取る。`WorkerContainer` は `RelayContainer & { idempotencyStore }` とする。
+- `BrowserContainer = RequestContainer & RelayContainer & { todoRepository, syncMetaRepository }` とする。`todoRepository` は collection のハイドレートと `changed` 受信時の再読に使う read-only 参照。
+
+## ドメインの追加
+
+### Tombstone
+
+```ts
+type TodoTombstone = Readonly<{ id: TodoId; deletedAt: Date; version: Version }>;
+type TodoState = Todo | TodoTombstone;
+```
+
+`TodoRepository.delete` は両 adapter とも soft delete で、行を `TodoTombstone` に置き換える。`findById` / `findAll` は tombstone を除外する。
+
+### `applyTodoEvent`
+
+```ts
+type ApplyResult =
+  | { kind: "applied"; state: TodoState; eventDrafts: readonly EventDraft<TodoEvent>[] }
+  | { kind: "noop" }
+  | { kind: "missing" };
+
+function applyTodoEvent(current: TodoState | null, event: TodoEvent, now: Date): ApplyResult;
+```
+
+| event | `current` | 結果 |
+| --- | --- | --- |
+| `todo.created { title }` | `null` | `applied`。`createdAt` / `updatedAt` は `event.occurredAt` |
+| `todo.created` | `Todo` / tombstone | `noop` |
+| `todo.toggled { completed }` | `Todo` | 既にその状態なら `noop`。それ以外は `Todo.complete` / `Todo.reopen` |
+| `todo.renamed { title }` | `Todo` | 同じ title なら `noop`。それ以外は `Todo.rename` |
+| `todo.deleted` | `Todo` | `applied`（tombstone）。`deletedAt` は `now` |
+| `toggled` / `renamed` / `deleted` | tombstone | `noop` |
+| `toggled` / `renamed` / `deleted` | `null` | `missing` |
+
+`now` は呼び出し側の `Clock` で、`created` 以外の `updatedAt` に使う。サーバーの適用とクライアントのリベースは同じ関数を使う。
+
+### 並び順
+
+一覧の並び順は `id` の降順とする。UUIDv7 が作成時刻を符号化しているため `createdAt` に依存しない。
 
 ## ブラウザ側の構成
 
@@ -70,7 +122,7 @@ apps/web/app/
   routes/            TanStack Router (file-based, CSR)
   components/        UI
   store/             TanStack DB collection + optimistic actions   ← presentation
-  sync/              leader election, BroadcastChannel, status     ← presentation
+  sync/              leader lock, tab channel, relay runner, status ← presentation
   presentation/      validator, errorDisplay など残るユーティリティ
 packages/core/src/
   adapters/indexeddb/                                              ← adapter
@@ -78,16 +130,23 @@ packages/core/src/
   application/di/browser.ts
 ```
 
-TanStack DB は UI が購読する read model であり presentation 層に属する。domain / application からは参照しない。UI は IDB を直接読まず、collection の live query だけを読む。
+TanStack DB は UI が購読する read model であり presentation 層に属する。domain / application からは参照しない。
+
+### ストレージ
+
+- DB 名は `spa-template:<workspaceId>`。認証導入までは `workspaceId = "local"`。ログアウトは DB を削除する。
+- `todos` ストア: `{ id, title, status, version, createdAt, updatedAt, deletedAt, syncSeq }`。`deletedAt` が非 null の行が tombstone。ローカルで作成した行の `syncSeq` は `0`。ローカルの mutation は `syncSeq` を変えない。
+- `outbox` ストア: `{ id, type, payload, occurredAt, aggregateId, createdAt, attempts, claimedAt, claimedBy, nextAttemptAt, processedAt, failedAt, lastError }`。index `(createdAt, id)` と `aggregateId`。
+- `meta` ストア: `{ cursor: number | null }`。
 
 ### 起動シーケンス
 
 1. `<head>` のインライン script が `localStorage` からテーマ設定を読み、bundle 到着前に app shell を正しい配色で描画する。
-2. `createBrowserContainer()` が `idb` で DB を開き、`RequestContainer` を組み立てる。
-3. `meta.cursor` の有無で分岐する。あれば 4 へ進む。なければ `bootstrap` が全件 `pull` を IDB に書き、cursor を保存するまで app shell のスケルトンを表示する。空リストは描画しない。
+2. `createBrowserContainer(workspaceId)` が `idb` で DB を開き、`BrowserContainer` を組み立てる。
+3. `meta.cursor` があれば 4 へ進む。なければ `bootstrap` を実行する。完了まで app shell のスケルトンを表示し、`unreachable` なら空のローカルストアで 4 へ進み、status を `offline` にする。`bootstrap` は `online` イベントと relay tick で `cursor` が入るまで再試行する。
 4. custom collection が `sync` の中で `todoRepository.findAll` を呼び、`begin / write / commit / markReady` でハイドレートする。
-5. ルートが live query を購読して描画する。cursor がある場合、ここまでネットワークに触れない。
-6. 全タブが BroadcastChannel `sync` を購読する。リーダータブだけが Web Lock `sync-relay` を取り、relay ループと `SyncGateway.subscribe` を開始する。
+5. ルートが live query を購読して描画する。`cursor` がある場合、ここまでネットワークに触れない。
+6. 全タブが `TabChannel` を購読し、`LeaderLock` を要求する。リーダーだけが relay ループと `SyncGateway.subscribe` を開始する。
 
 ### 描画粒度
 
@@ -103,37 +162,53 @@ UI event
   → mutationFn
       → usecase (例 changeTodoStatus)  IDB tx: todos 更新 + outbox 追記
       → collection sync writer         確定値を write/commit し optimistic を解消
-      → BroadcastChannel               changed {aggregateIds} と kick を送信
+      → TabChannel                     changed {aggregateIds} と kick を送信
   → relay (leader tab, 非同期)          outbox claim → SyncGateway.push → finalize
 ```
 
-usecase は変更しない。`ServiceArgs` の `container` にブラウザ用コンテナを渡す。
+usecase は変更しない。`ServiceArgs` の `container` に `BrowserContainer` を渡す。ブラウザ側の transport boundary はフォーム入力（`validator.ts`）と `validateSearch`（URL パラメータ）である。
 
 ### タブ間の伝播
 
-BroadcastChannel `sync` のメッセージは 3 種類とする。
+`TabChannel` のメッセージは 4 種類とする。
 
 | メッセージ | 送信者 | 受信側の処理 |
 | --- | --- | --- |
-| `changed { aggregateIds }` | mutation を commit したタブ、`applyRemoteChange` を commit したリーダー | 該当行を IDB から再読し、collection の sync writer に write する（削除済みなら delete） |
+| `changed { aggregateIds }` | mutation を commit したタブ、`applyRemoteChange` を commit したリーダー | 該当行を `todoRepository.findManyIncludingDeleted` で再読し、collection の sync writer に write する（tombstone なら delete） |
 | `kick` | mutation を commit したタブ | リーダーが relay tick を起動する |
-| `status { online, pending, quarantined }` | リーダー | 同期インジケータを更新する |
+| `status { state, pending, quarantined }` | リーダー | 同期インジケータを更新する。`state` は `online | offline | unauthorized` |
+| `handoff` | visible になったタブ | リーダーが hidden なら現在の tick 完了後にロックを解放する |
 
 ### Unit of Work の不変条件
 
-- 1 UoW は `todos` と `outbox` にまたがる 1 つの IDB `readwrite` トランザクションである。`run(fn)` の内部で IDB 以外の Promise を `await` してはならない。トランザクションが auto commit し、後続の書き込みが `TransactionInactiveError` になる。この制約を `UnitOfWorkContext` の JSDoc に明記する。
-- クライアントの OCC は `findById` で読んだ `version` と `save` 時点の格納値を同一トランザクション内で比較する。他の writer は割り込めないため `ConflictError` は発生しない。契約を満たすために実装はするが、クライアントの `version` はローカル専用であり同期には使わない。
+- 1 UoW は `todos` と `outbox` にまたがる 1 つの IDB `readwrite` トランザクションである。`run(fn)` の内部で IDB 以外の Promise を `await` してはならない（auto commit 後の書き込みは `TransactionInactiveError` になる）。この制約を `UnitOfWorkContext` の JSDoc に明記する。
+- OCC は `findById` で読んだ `version` と `save` 時点の格納値を同一トランザクション内で比較する。IDB は同一ストアへの `readwrite` を直列化するため `ConflictError` は発生しない。クライアントの `version` はローカル専用であり同期には使わない。
 
 ### Outbox と relay
 
-- outbox の行は `{ id, type, payload, occurredAt, aggregateId, attempts, claimedAt, nextAttemptAt, processedAt, failedAt }` とし、`OutboxRepository` 契約を IDB で実装する。
-- `OutboxRepository` に `countPending()` と `listQuarantined()` を追加し、同期インジケータと「同期できなかった変更」の表示に使う。
-- relay は `processOutboxEvents` を使う。dispatcher は `SyncGateway.push(events)` を呼ぶ HTTP 実装で、サーバーの per-event 結果を `EventDispatchOutcome` に写す。
-- `EventDispatchOutcome` に `unreachable` を追加する。network error・timeout・応答なしはこれに分類し、`attempts` と `nextAttemptAt` を変更せず claim だけを解放する。オフライン期間の長さは quarantine に影響しない。
-- relay の起動契機は `kick` の受信、`online` イベント、WebSocket 再接続、フォールバックのポーリング間隔の 4 つとする。
-- `claimPending` は `(createdAt, id)` 順で返すが厳密な順序は保証しない。因果順（`created → renamed`）はサーバーが未作成 id への event を `retryable` として返すことで自己修復する。
-- `pruneProcessed` はリーダーの relay tick に載せる。
-- リーダー選出は Web Locks API `navigator.locks.request("sync-relay", ...)` で行う。リーダーは `meta.leaderHeartbeat` を 5 秒ごとに更新する。他タブは heartbeat が 15 秒更新されなければ `steal: true` でロックを奪う。
+- `OutboxRepository` に `countPending()`、`listQuarantined()`、`findPendingByAggregate(aggregateId)` を追加する。
+- `claimPending` は `(createdAt, id)` の昇順を保証し、`limit` に達しても最後の aggregate の pending 行をすべて含めてから返す。同一 aggregate の event はバッチを跨がない。
+- relay は `processOutboxEvents` を使い、dispatcher は `relayDispatcher` とする。サーバーの per-event 結果は次のとおり `EventDispatchOutcome` に写す。
+
+| サーバー結果 | `EventDispatchOutcome` | `finalize` |
+| --- | --- | --- |
+| `applied` / `noop` | `success` | `processed` |
+| `retryable` | `failure` | `attempts + 1`、backoff。`maxAttempts` 超で quarantine |
+| network error / timeout / 応答なし | `unreachable` | `released`。`attempts` と `nextAttemptAt` は変えず claim だけ解放する |
+| `rejected { reason, change }` | `permanent { detail: change }` | `attempts` に関係なく quarantine（`nextAttemptAt: null`）。`cascade: true` で同一 aggregate の未 processed 行も quarantine する |
+| `401` | 全行 `unreachable` | `released`。dispatcher は status を `unauthorized` にし、relay ループは次の tick 前に停止する |
+
+- `FinalizeOutboxArgs` は `{ processed, failures, released, now }`。`OutboxFailure` は `{ id, error, nextAttemptAt, cascade }`。
+- `processOutboxEvents` は `finalize` 完了後に `options.onFinalized({ permanent })` を呼ぶ。relay runner はここで `permanent.detail` を `applyRemoteChange(change, { advanceCursor: false })` に流す。
+- `retryable` の既定値は `maxAttempts: 10`、backoff は `min(2^(attempts-1) × 2s, 5min)`。
+- relay の起動契機は `kick` の受信、`online` イベント、WebSocket 再接続、60 秒のフォールバックポーリングの 4 つとする。
+- `pruneProcessed`（7 日）と tombstone の削除（`deletedAt` から 30 日、`syncSeq > 0` の行のみ）はリーダーの relay tick に載せる。
+
+### リーダー選出
+
+- `LeaderLock` の実装は Web Locks API `navigator.locks.request("sync-relay")`。タブの終了・クラッシュ時の解放はブラウザに任せる。heartbeat と `steal` は使わない。
+- リーダーは tick ごとに `navigator.locks.query()` で自分が holder であることを確認し、違えばループを止める。
+- visible になったタブは `handoff` を送る。hidden のリーダーは現在の tick 完了後にロックを解放する。次の holder も同じ規則に従うため、リーダーは visible なタブに収束する。
 
 ### サーバーからの変更の取り込み
 
@@ -143,19 +218,28 @@ BroadcastChannel `sync` のメッセージは 3 種類とする。
 
 1. `SyncGateway.subscribe(since = cursor)` で WebSocket を張り、受信した変更をバッファする。
 2. `SyncGateway.pull(since = cursor)` で差分を取得し `applyRemoteChange` に流す。
-3. バッファのうち `seq > cursor` のものを適用し、以降は WebSocket の受信をそのまま適用する。
+3. バッファを `seq` 順に並べ、`seq > cursor` のものを適用する。以降は WebSocket の受信をそのまま適用する。
 
-`applyRemoteChange` は 1 つの IDB トランザクションで次を行う。
+WebSocket が切断されている間、リーダーは 30 秒ごとに `pull` する。
 
-1. `snapshot` が `null` ならローカル行を削除する。そうでなければ `Todo.reconstruct` で再水和し、OCC を経由しない `replace` でローカル行を上書きする。
-2. その `aggregateId` の outbox 行のうち未 processed かつ未 quarantine のものを `applyEvent` で snapshot の上に再適用する。遷移が返す `eventDrafts` は outbox に追加しない。削除済み aggregate への event は捨てる。
-3. `meta.cursor` を `max(cursor, seq)` に更新する。
+`applyRemoteChange(change, { advanceCursor })` は `todos` / `outbox` / `meta` にまたがる 1 つの IDB トランザクションで次を行う。
+
+1. `todos` の行を読む。`change.seq < row.syncSeq` なら何もしない。
+2. `snapshot` から `TodoState` を作り（`null` なら tombstone、それ以外は `Todo.reconstruct`）、OCC を経由しない `replace` で `syncSeq = change.seq` として書く。
+3. `findPendingByAggregate` で未 processed かつ未 quarantine の outbox 行を `(createdAt, id)` 順に取り、`todoEventDecoders` で decode して `applyTodoEvent` で畳み込む。`missing` は捨てる。結果を `replace` で書く（`syncSeq` は変えない）。`eventDrafts` は outbox に追加しない。
+4. `advanceCursor` が真なら `meta.cursor = max(cursor, seq)` にする。
 
 commit 後に `changed { aggregateIds }` を broadcast する。
 
 自分が push した event の echo も同じ経路で適用する。pending 中はリベースが吸収し、ack 後は `updatedAt` と `version` がサーバー値に揃う。
 
-サーバーが cursor 失効（`410`）を返した場合、`todos` ストアを全消去して `bootstrap` をやり直す。outbox は保持する。
+### bootstrap
+
+1. `SyncGateway.pull(since = 0, limit)` を `hasMore` が偽になるまで繰り返し、変更をメモリに集める。
+2. 1 つの IDB トランザクションで `todos` を全消去し、集めた snapshot を `syncSeq` 付きで書き、`meta.cursor` を最後の `seq` にし、pending outbox 行を持つ全 aggregate を `applyRemoteChange` の手順 3 でリベースする。
+3. commit 後に collection を再ハイドレートし、`changed` を broadcast する。
+
+途中で失敗したら `todos` と `cursor` に触れず終了する。サーバーが `410` を返した場合も同じ手順でやり直す。outbox は保持する。
 
 ### エラーとロールバック
 
@@ -165,58 +249,90 @@ push の結果は event ごとに次のとおり扱う。
 
 | 結果 | relay の扱い | UI |
 | --- | --- | --- |
-| `applied` / `noop` | outbox 行を processed にする | なし |
-| `retryable`（サーバーが判定） | `attempts` + backoff。`maxAttempts` 超で quarantine | pending のまま |
-| `unreachable`（network / timeout） | `attempts` を増やさず claim を解放。`online` / 再接続で kick | offline 表示 |
-| `rejected`（validation / business / forbidden） | quarantine（`nextAttemptAt: null`）。同梱された snapshot を `applyRemoteChange` に流してローカルをロールバックする | 「同期できなかった変更」として通知 |
-| `unauthorized` | relay を停止する | ログインへ遷移 |
+| `applied` / `noop` | processed | なし |
+| `retryable` | backoff 付きリトライ、`maxAttempts` 超で quarantine | pending のまま |
+| `unreachable` | claim 解放。`online` / 再接続で kick | offline 表示 |
+| `rejected` | quarantine（同一 aggregate へカスケード）。同梱の `change` でローカルをロールバック | 「同期できなかった変更」として通知 |
+| `unauthorized` | relay 停止 | ログインへ遷移 |
 
 ## 競合解決
 
-event は意図であり、サーバーは受け取った event を現在のサーバー状態に対して domain の遷移関数で適用する。既存の domain event は set 意味論（`toggled { completed }`、`renamed { title }`）なのでそのまま使う。
+event は意図であり、サーバーは受け取った event を現在のサーバー状態に対して `applyTodoEvent` で適用する。既存の domain event は set 意味論なのでそのまま使う。
 
-| event | サーバーでの適用 | 同じ aggregate への他の変更との関係 |
-| --- | --- | --- |
-| `todo.created { title }` | `Todo.create`（client 採番の id を使う） | 同 id が既にあれば no-op |
-| `todo.toggled { completed }` | `Todo.complete` / `Todo.reopen` | 既にその状態なら no-op。rename と可換 |
-| `todo.renamed { title }` | `Todo.rename` | rename 同士のみが競合。サーバー到着順の LWW |
-| `todo.deleted` | soft delete | 削除済みなら no-op。後から届く rename / toggle は捨てる |
-| `toggled` / `renamed` / `deleted` で id が未作成かつ tombstone なし | `retryable` | `created` の到着を待つ |
+| event | 同じ aggregate への他の変更との関係 |
+| --- | --- |
+| `todo.created` | 同 id が既にあれば no-op |
+| `todo.toggled` | 既にその状態なら no-op。rename と可換 |
+| `todo.renamed` | rename 同士のみが競合。サーバー到着順（`sync_seq`）の LWW |
+| `todo.deleted` | 削除済みなら no-op。後から届く rename / toggle は no-op |
+| `toggled` / `renamed` / `deleted` で id が未作成かつ tombstone なし | `retryable`。`created` の到着を待つ |
 
-- LWW の順序はサーバー到着順（`sync_seq`）とする。`occurredAt` は診断用に保存するだけで、domain 遷移に渡す `now` はサーバーの `Clock` である。
-- クライアント間の競合判定に `expectedVersion` の一致は要求しない。OCC はサーバー内部の並行リクエスト同士の整合性にのみ使う。
-- 競合の意味論は domain が決める。同期層は順序と配送だけを担う。
+- `expectedVersion` の一致はクライアント間の競合判定に使わない。
+- 1 event = 1 UoW とする。複数 aggregate にまたがる mutation はサーバー側でアトミックにならない。
 
 ## 同期サーバーの構成
 
 `apps/sync-server/` に Hono アプリを置き、`@hono/node-server` v2 の組み込み WebSocket を使う。永続化は libSQL adapter と `LibsqlUnitOfWorkProvider` を使う。
 
+### 不変条件
+
+- 同期サーバーは 1 プロセスで動かし、push の適用は `withWriteLock` で直列化する。
+- `sync_seq` の採番と行の書き込みは同一トランザクションで行う。
+- WebSocket への配信は commit 後に commit 順で行う。プロセス内の emitter を使う。
+
 ### スキーマ
 
-- `todos` に `deleted_at`（tombstone）と `sync_seq` を追加する。`sync_seq` は書き込みごとに `sync_counter` テーブルから同一トランザクション内で採番する。
+- `todos` に `deleted_at`（tombstone）と `sync_seq` を追加する。`sync_seq` は書き込みごとに `sync_counter` テーブルから採番する。
 - `processed_events (event_id, processed_at)` を追加する。
-- tombstone の保持期間は 30 日とする。prune 時に削除した最大の `sync_seq` を `sync_counter.pruned_seq` に記録する。
+- `sync_counter` に `pruned_seq` を持つ。
 
 ### port の追加
 
-- `TodoRepository.delete` は soft delete とする。`findById` / `findAll` は tombstone を除外する。
-- `TodoRepository.findByIdIncludingDeleted(id)` を追加し、`applyEvent` が「削除済み」と「未作成」を区別するために使う。
-- `TodoRepository.replace(todo)` を追加し、クライアントの `applyRemoteChange` が OCC を経由せずに snapshot を書くために使う。
-- `UnitOfWorkContext.markProcessed(eventId)` を追加し、`processed_events` への書き込みを apply と同一トランザクションに入れる。既存の `IdempotencyStore` port は worker スコープ用として残す。
+- `TodoRepository.delete` は soft delete。`findById` / `findAll` は tombstone を除外する。
+- `TodoRepository.findByIdIncludingDeleted(id): Promise<Versioned<TodoState> | null>`。
+- `TodoRepository.findManyIncludingDeleted(ids): Promise<ReadonlyMap<TodoId, TodoState>>`（read-only）。
+- `TodoRepository.findAll(): Promise<readonly Todo[]>`（read-only、`id` 降順）。
+- `TodoRepository.replace(state: TodoState, syncSeq: number)`。OCC を経由しない。
+- `UnitOfWorkContext.markProcessed(eventId)`。`processed_events` への書き込みを apply と同一トランザクションに入れる。既存の `IdempotencyStore` port は consumer スコープ用として残す。
 
 ### エンドポイント
 
-- `POST /sync/push` — event の配列を受け取り、1 件ずつ `applyEvent` を `UnitOfWorkProvider.run` 内で実行する。1 event = 1 UoW とし、1 件の失敗は他に波及しない。レスポンスは event ごとに `{ id, result }` で、`result` は `applied | noop | retryable { reason } | rejected { reason, snapshot }` とする。リクエスト全体を 400 で落とすのは envelope が壊れているときだけ。
-- `GET /sync/pull?since=<seq>` — `since` より大きい `sync_seq` の行を `SyncChange[]` と最新 cursor で返す。`since` を省略した場合は tombstone を除いた全件。`since < pruned_seq` の場合は `410`。
-- `GET /sync/ws?since=<seq>` — 接続直後に `since` 以降の差分を流し、以降は push が適用されるたびに `SyncChange` を配信する。
+- `POST /sync/push` — event の配列を受け取り、配列順に 1 件ずつ `applyPushedEvent` を実行する。レスポンスは event ごとに `{ id, result }` で、`result` は `applied | noop | retryable { reason } | rejected { reason, change }`。`change` は該当 aggregate の現在の `SyncChange`（行がなければ `snapshot: null`、`seq` は最新の `sync_seq`）。
+- `GET /sync/pull?since=<seq>&limit=<n>` — `since` より大きい `sync_seq` の行を `sync_seq` 昇順で `{ changes, cursor, hasMore }` として返す。`since = 0` は bootstrap で tombstone を除外する。`0 < since < pruned_seq` は `410`。`limit` の上限は 500。
+- `GET /sync/ws?since=<seq>` — 接続直後に `since` 以降の差分を流し、以降は commit ごとに `SyncChange` を配信する。
 
-認証はスコープ外とするが、最初の同期リクエストの `401` を `SyncGateway` のエラー経路で受け、relay 停止とログイン遷移につなげられる構造にする。
+認証はスコープ外とするが、`401` を `SyncGateway` のエラー経路で受け、relay 停止とログイン遷移につなげられる構造にする。
 
-### サーバー側バリデーション
+### `applyPushedEvent`
 
-1. transport boundary（Hono handler）— zod で envelope の形と DoS 対策を見る。`events` は長さ 100 以下、ボディサイズ上限、各 event は `{ id: uuid, type: 既知の event type, aggregateId: string, occurredAt: iso datetime, payload: unknown }`。違反は 400 でリクエスト全体を拒否する。
-2. event decode（application 層）— `todoEventDecoders` を per-event で通す。payload の形違いと `IdGenerator.validate` 不通過は `rejected(validation)`、`TodoTitle.create` の `BusinessRuleError` は `rejected(business)`。`buildEventDecoder` の失敗を per-event の `rejected` に読み替える薄い層を挟む。
-3. domain 適用（`applyEvent`）— tombstone あり → no-op、`created` の id 重複 → no-op、`event.id` が `processed_events` にある → noop。aggregate の所有者 ≠ actor を `ForbiddenError` → `rejected(forbidden)` にする位置をここに設ける。
+1 event = 1 UoW。
+
+1. `event.id` が `processed_events` にあれば `noop`。
+2. `findByIdIncludingDeleted` で現在の状態を読み、所有者 ≠ actor なら `ForbiddenError`。
+3. `applyTodoEvent(current, event, clock.now())` を適用する。`missing` は `retryable`。`applied` は `insert` / `save` / `replace` で書き、`eventDrafts` をサーバーの outbox に入れる（既存の relay / consumer 用。WebSocket 配信とは独立）。
+4. `markProcessed(event.id)`。
+
+エラーは次のとおり `result` に写す。
+
+| エラー | `result` |
+| --- | --- |
+| `BusinessRuleError` | `rejected(business)` |
+| `ForbiddenError` | `rejected(forbidden)` |
+| `ConflictError`、`SystemError`、想定外の throw | `retryable`（ログに残す） |
+
+### バリデーション
+
+1. envelope（Hono handler）— `events` は配列かつ長さ 100 以下、ボディサイズ上限。違反は `400` でリクエスト全体を拒否する。
+2. event（Hono handler）— `todoEventDecoders` と共有する zod スキーマを `type` の discriminated union にして 1 件ずつ検証する。`{ id: uuid v7, type, aggregateId, occurredAt: iso datetime, payload }` の形、`aggregateId === payload.todoId`、`IdGenerator.validate` を見る。違反はその event だけ `rejected(validation)` にする。
+3. domain（`applyPushedEvent`）— `TodoTitle.create` などの `BusinessRuleError` は `rejected(business)`。
+
+### 保持と prune
+
+サーバーの prune tick で次を削除する。
+
+- outbox の processed 行: 7 日
+- `processed_events`: 30 日
+- tombstone: `deleted_at` から 30 日。削除した最大の `sync_seq` を `sync_counter.pruned_seq` に記録する
 
 ## ライブラリ選定
 
@@ -238,6 +354,7 @@ event は意図であり、サーバーは受け取った event を現在のサ�
 - `@tanstack/offline-transactions` — outbox が entity 書き込みと同一トランザクションにならない
 - `sonnes/indexeddb-collection` — 成熟度不足
 - MobX — mutable なオブジェクトプール前提で immutable な domain 方針と衝突する
+- Web Worker（Comlink）— 現在の規模では不要
 - 外部 sync engine（ElectricSQL / PowerSync / Zero）— `SyncGateway` を port にしてあるため後から差し替え可能
 
 ### 検証したバージョン（2026-09-01 時点）
@@ -260,22 +377,26 @@ Cloudflare / Durable Objects / AWS / GCP のランタイム、`infra/`、Workers
 
 ### Phase 2: walking skeleton
 
-`adapters/indexeddb/` と `di/browser.ts` を実装し、`apps/web` を TanStack Router 単体の CSR に組み替える。起動 → IDB からハイドレート → 一覧描画 → toggle が IDB に書かれる → リロードしても残る、を縦に通す。行単位の live query で 1 行の toggle が他の行を再レンダリングしないことを確認する。TanStack DB の custom collection と `createOptimisticAction` を検証し、ストア選定を確定する。`fake-indexeddb` で adapter の integration test を書く。
+`domain/todo/applyEvent.ts` と port の追加、`adapters/indexeddb/`（`todoRepository`・`outboxRepository.save`・`syncMetaRepository`・`unitOfWork`）、`di/browser.ts` を実装し、`apps/web` を TanStack Router 単体の CSR に組み替える。DB 名を `workspaceId` で分ける。起動 → IDB からハイドレート → 一覧描画 → toggle が `todos` と `outbox` に同一トランザクションで書かれる → リロードしても残る、を縦に通す。行単位の live query で 1 行の toggle が他の行を再レンダリングしないことを確認する。TanStack DB の custom collection と `createOptimisticAction` を検証し、ストア選定を確定する。`fake-indexeddb` で adapter の integration test と `applyTodoEvent` の unit test を書く。
 
 ### Phase 3: 全ミューテーションと outbox
 
-add / rename / delete を移植する。IDB 版 `OutboxRepository`（`countPending` / `listQuarantined` を含む）を実装し、`processOutboxEvents` を Web Locks のリーダー上で回す。BroadcastChannel の `changed` / `kick` / `status` を実装し、2 タブ間で mutation が伝播することを確認する。`SyncGateway` は常に `unreachable` を返す null adapter で動かし、pending インジケータと `online` 契機の kick を確認する。
+add / rename / delete（soft delete）を移植する。IDB 版 `OutboxRepository` の残り（`claimPending` の aggregate 境界、`finalize` の `released` / `cascade`、`countPending` / `listQuarantined` / `findPendingByAggregate`）と `EventDispatchOutcome` の 4 値化、`onFinalized` を実装する。`LeaderLock` / `TabChannel` port と実装、`handoff`、`changed` / `kick` / `status` を実装し、2 タブ間で mutation が伝播することを確認する。`SyncGateway` は常に `unreachable` を返す null adapter で動かし、pending インジケータと `online` 契機の kick を確認する。port の fake で relay runner を Node でテストする。
 
 ### Phase 4: 同期サーバー
 
-`apps/sync-server` を作り、tombstone・`sync_seq`・`processed_events` を libSQL schema に足して push / pull / ws を実装する。`applyEvent` を両側で共有し、HTTP 版 `SyncGateway`・`bootstrap`・`applyRemoteChange` を実装して、2 タブ・2 ブラウザで変更が伝播することを確認する。次をテストで固定する。
+`apps/sync-server` を作り、tombstone・`sync_seq`・`processed_events`・`pruned_seq` を libSQL schema に足して push / pull / ws を実装する。`applyPushedEvent`・`relayDispatcher`・HTTP 版 `SyncGateway`・`bootstrap`・`applyRemoteChange` を実装して、2 タブ・2 ブラウザで変更が伝播することを確認する。次をテストで固定する。
 
 - toggle × rename の可換、rename × rename の LWW、delete 優先
-- `rejected` の quarantine と snapshot によるロールバック
-- `unreachable` が `attempts` を増やさないこと
+- `rejected` の quarantine、カスケード、`change` によるロールバック（cursor が進まないこと）
+- `unreachable` が `attempts` を増やさないこと、`401` で relay が止まること
 - ws 先行購読 → pull → バッファ適用で取りこぼしがないこと
+- `seq < syncSeq` の change が無視されること
 - 自分の echo を適用しても pending が消えないこと
+- `created` → `renamed` が同一バッチで配列順に適用されること
+- 初回起動がオフラインでも操作でき、後の bootstrap で pending が再適用されること
 - `410` からの bootstrap やり直し
+- 並行 push の `ConflictError` が `retryable` になること
 
 ### Phase 5: 速さのデザイン
 
@@ -292,7 +413,8 @@ CLAUDE.md の Frontend / Reference runtimes 節と `docs/frontend_implementation
 ## CLAUDE.md への影響
 
 - Frontend 節の「server component をデフォルトにする」「mutation は server component → client island → React 19 primitives の三層」「per-fragment streaming」は廃止する。置き換わる原則は「UI は collection の live query だけを読む」「行は自分の id で購読し、リストは id の並びだけを購読する」「mutation は optimistic action 経由で usecase を呼ぶ」「IDB を UI から直接読まない」「タブ間の通知は BroadcastChannel、IDB は永続化のみ」である。
-- Input validation の「transport boundary」は、ブラウザ側では UI 入力（フォーム）、サーバー側では `POST /sync/push` のペイロードになる。
-- Key concepts の Outbox に「network 到達不能は失敗に数えない（`unreachable`）」を加える。
+- Input validation の「transport boundary」は、ブラウザ側ではフォーム入力と `validateSearch`、サーバー側では `POST /sync/push` のペイロードになる。
+- Key concepts の Outbox に「network 到達不能は失敗に数えない（`unreachable`）」「`rejected` は即 quarantine し同一 aggregate にカスケードする」を加える。
+- Key concepts に「競合の意味論は `applyTodoEvent` が決め、同期層は順序と配送だけを担う」「同期サーバーは単一ライター」を加える。
 - Reference runtimes 節は削除し、ブラウザランタイムと同期サーバーの 2 つの entry point を記述する。
 - Principles / Architecture / Error handling の各節はそのまま有効である。
