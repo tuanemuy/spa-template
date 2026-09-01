@@ -1,65 +1,63 @@
 // Test harness for application-layer integration tests.
 //
-// Runs inside a Workers isolate via `vitest-pool-workers`; the
-// `cloudflare:test` `env.DB` binding is a real D1 SQLite database
-// (in-memory under Miniflare). Per-test row cleanup is owned by
-// `packages/core/src/adapters/d1/__tests__/setup.ts` (TRUNCATE in `beforeEach`),
-// so the harness here is intentionally thin: each call to
-// `createTestContainer()` just builds a fresh DI container around the
-// shared binding.
-import { env } from "cloudflare:test";
-import { type Database, getDatabase } from "@repo/core/adapters/d1/client";
-import { D1IdempotencyStore } from "@repo/core/adapters/d1/repositories/idempotencyStore";
-import { D1OutboxRepository } from "@repo/core/adapters/d1/repositories/outboxRepository";
-import { D1UnitOfWorkProvider } from "@repo/core/adapters/d1/unitOfWork";
+// Each test gets an isolated, migrated libSQL database from the adapter
+// harness (`adapters/libsql/__tests__/helpers.ts`) and a container that
+// exposes both the request and worker scopes — the suites exercise
+// usecases and worker pipelines together. Production code uses one scope
+// or the other, never this fat shape.
+import {
+  createTestContainer as createLibsqlTestContainer,
+  type TestContainer as LibsqlTestContainer,
+} from "@repo/core/adapters/libsql/__tests__/helpers";
 import type {
   RequestContainer,
   WorkerContainer,
 } from "@repo/core/application/di/types";
-import { SystemClock } from "@repo/core/application/ports/clock";
-import { UuidV7Generator } from "@repo/core/application/ports/idGenerator";
-import { ConsoleLogger } from "@repo/core/application/ports/logger";
 import { content } from "@repo/core/config";
-import { beforeEach } from "vitest";
+import { afterEach, beforeEach } from "vitest";
 
-// Tests need both scopes — they exercise usecases (request) and worker
-// pipelines in the same suite. Production code uses one container or
-// the other, never this fat shape.
 export type TestContainer = RequestContainer &
-  WorkerContainer & {
-    db: Database;
-  };
+  WorkerContainer &
+  Pick<LibsqlTestContainer, "db" | "client" | "close">;
 
-export function createTestContainer(): TestContainer {
-  const db = getDatabase(env.DB);
+export async function createTestContainer(): Promise<TestContainer> {
+  const libsql = await createLibsqlTestContainer();
   return {
     config: {
       ...content,
-      appUrl: "http://localhost:8787",
+      appUrl: "http://localhost:3000",
     },
-    unitOfWorkProvider: new D1UnitOfWorkProvider(
-      db,
-      SystemClock,
-      UuidV7Generator,
-    ),
-    outboxRepository: new D1OutboxRepository(db, UuidV7Generator, SystemClock),
-    idempotencyStore: new D1IdempotencyStore(db, SystemClock),
-    clock: SystemClock,
-    idGenerator: UuidV7Generator,
-    logger: ConsoleLogger,
-    db,
+    unitOfWorkProvider: libsql.unitOfWorkProvider,
+    outboxRepository: libsql.outboxRepository,
+    idempotencyStore: libsql.idempotencyStore,
+    clock: libsql.clock,
+    idGenerator: libsql.idGenerator,
+    logger: libsql.logger,
+    db: libsql.db,
+    client: libsql.client,
+    close: libsql.close,
   };
 }
 
 /**
- * Suite hook that yields a fresh `TestContainer` per test. Row
- * cleanup happens globally in the D1 pool's `setup.ts`, so this is
- * just a constructor + getter — no `afterEach` work is needed.
+ * Suite hook that yields a fresh `TestContainer` per test and closes
+ * (and deletes) its database afterwards.
  */
 export function setupTestContainer(): () => TestContainer {
-  let container: TestContainer;
-  beforeEach(() => {
-    container = createTestContainer();
+  let container: TestContainer | null = null;
+  beforeEach(async () => {
+    container = await createTestContainer();
   });
-  return () => container;
+  afterEach(() => {
+    container?.close();
+    container = null;
+  });
+  return () => {
+    if (container === null) {
+      throw new Error(
+        "setupTestContainer(): container accessed outside a test",
+      );
+    }
+    return container;
+  };
 }

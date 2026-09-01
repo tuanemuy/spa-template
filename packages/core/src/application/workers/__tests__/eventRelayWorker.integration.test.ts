@@ -1,4 +1,4 @@
-import * as schema from "@repo/core/adapters/d1/schema";
+import * as schema from "@repo/core/adapters/libsql/schema";
 import type { DomainEvent } from "@repo/core/domain/common/event";
 import { TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
@@ -129,7 +129,7 @@ describe("processOutboxEvents", () => {
         mock: { calls: ReadonlyArray<readonly unknown[]> };
       }
     ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[]).length).toBe(2);
+    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(2);
     const pending = await container.db
       .select({ id: schema.outboxEvents.id })
       .from(schema.outboxEvents)
@@ -228,7 +228,7 @@ describe("processOutboxEvents", () => {
         mock: { calls: ReadonlyArray<readonly unknown[]> };
       }
     ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[]).length).toBe(1);
+    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(1);
 
     const rows = await container.db
       .select()
@@ -488,7 +488,7 @@ describe("processOutboxEvents", () => {
         mock: { calls: ReadonlyArray<readonly unknown[]> };
       }
     ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[]).length).toBe(10);
+    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(10);
   });
 
   it("treats a thrown dispatcher as a batch-wide failure", async () => {

@@ -103,7 +103,7 @@ The `*-wal` / `*-shm` sidecar files do **not** need to be copied; SQLite reconst
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `journal_mode = WAL`    | Readers do not block the single writer. Matches the throughput model the deferred-batch UoW assumes.                                                                                                      |
 | `foreign_keys = ON`     | SQLite ships with FK enforcement off; D1 has it on by default. Without this PRAGMA the libSQL adapter would silently diverge for any future FK relation.                                                  |
-| `busy_timeout = 5000`   | Gives a 5-second wait before a contended write surfaces as `SQLITE_BUSY`. The UoW does not retry on `SQLITE_BUSY`, so this buffer is the only protection against transient contention from cron sweeps.   |
+| busy timeout (client option, 5000 ms) | Gives a 5-second wait before a contended write surfaces as `SQLITE_BUSY`. Set via `createLibsqlClient({ busyTimeoutMs })` rather than a PRAGMA because the embedded driver reopens its connection per transaction. The UoW does not retry on `SQLITE_BUSY`, so this buffer is the only protection against transient contention from cron sweeps. |
 
 ## Worker runner (relay / consumer / pruner)
 

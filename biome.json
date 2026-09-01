@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.4.15/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.5.11/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -10,7 +10,6 @@
     "includes": [
       "apps/**",
       "packages/**",
-      "infra/**",
       "*.ts",
       "*.mjs",
       "*.json",
@@ -28,7 +27,6 @@
     "includes": [
       "apps/**",
       "packages/**",
-      "infra/**",
       "!**/components/ui/**",
       "!**/styles/**",
       "!**/templates/**"

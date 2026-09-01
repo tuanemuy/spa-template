@@ -18,13 +18,14 @@ import { PendingBatch } from "./pendingBatch";
 import { isOccGuardViolation, mapDbError } from "./repositories/helpers";
 import { LibsqlOutboxRepository } from "./repositories/outboxRepository";
 import { LibsqlTodoRepository } from "./repositories/todoRepository";
+import { withWriteLock } from "./writeLock";
 
 /**
  * libSQL `UnitOfWorkProvider`. Reads run immediately against `db`;
  * writes accumulate on a `PendingBatch` and flush sequentially inside a
  * single interactive transaction. OCC failure surfaces via the
  * `_occ_guard` CHECK and is mapped to `ConflictError`. Read-your-write
- * within the same UoW is intentionally unsupported (matches the D1 adapter).
+ * within the same UoW is intentionally unsupported.
  */
 export class LibsqlUnitOfWorkProvider implements UnitOfWorkProvider {
   constructor(
@@ -82,14 +83,16 @@ export class LibsqlUnitOfWorkProvider implements UnitOfWorkProvider {
       // wrapper sidesteps TS narrowing inside the closure.
       const handlerRef: { current: (() => never) | null } = { current: null };
       try {
-        await this.db.transaction(async (tx) => {
-          for (const stmt of statements) {
-            if (stmt.kind === "occ") {
-              handlerRef.current = stmt.onConflict;
+        await withWriteLock(this.db, () =>
+          this.db.transaction(async (tx) => {
+            for (const stmt of statements) {
+              if (stmt.kind === "occ") {
+                handlerRef.current = stmt.onConflict;
+              }
+              await stmt.run(tx);
             }
-            await stmt.run(tx);
-          }
-        });
+          }),
+        );
       } catch (error) {
         if (isOccGuardViolation(error) && handlerRef.current !== null) {
           handlerRef.current();

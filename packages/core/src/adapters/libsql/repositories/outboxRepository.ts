@@ -23,6 +23,7 @@ import {
 import type { Database } from "../client";
 import type { PendingBatch } from "../pendingBatch";
 import { outboxEvents } from "../schema";
+import { withWriteLock } from "../writeLock";
 import { mapDbError } from "./helpers";
 
 /**
@@ -85,19 +86,21 @@ export class LibsqlOutboxRepository implements OutboxRepository {
         .orderBy(asc(outboxEvents.createdAt), asc(outboxEvents.id))
         .limit(limit);
 
-      const rows = await this.db
-        .update(outboxEvents)
-        .set({ claimedAt: now, claimedBy: workerId })
-        .where(inArray(outboxEvents.id, eligibleIds))
-        .returning({
-          id: outboxEvents.id,
-          eventType: outboxEvents.eventType,
-          aggregateId: outboxEvents.aggregateId,
-          payload: outboxEvents.payload,
-          occurredAt: outboxEvents.occurredAt,
-          createdAt: outboxEvents.createdAt,
-          attempts: outboxEvents.attempts,
-        });
+      const rows = await withWriteLock(this.db, () =>
+        this.db
+          .update(outboxEvents)
+          .set({ claimedAt: now, claimedBy: workerId })
+          .where(inArray(outboxEvents.id, eligibleIds))
+          .returning({
+            id: outboxEvents.id,
+            eventType: outboxEvents.eventType,
+            aggregateId: outboxEvents.aggregateId,
+            payload: outboxEvents.payload,
+            occurredAt: outboxEvents.occurredAt,
+            createdAt: outboxEvents.createdAt,
+            attempts: outboxEvents.attempts,
+          }),
+      );
 
       // RETURNING does not preserve ORDER BY; resort to approximate
       // FIFO (consumers must be idempotent regardless).
@@ -131,52 +134,56 @@ export class LibsqlOutboxRepository implements OutboxRepository {
     await mapDbError("Failed to finalize outbox events", async () => {
       // Interactive transaction so a crash mid-call cannot leave
       // failures recorded without their matching successes.
-      await this.db.transaction(async (tx) => {
-        if (processed.length > 0) {
-          await tx
-            .update(outboxEvents)
-            .set({ processedAt: now, claimedAt: null, claimedBy: null })
-            .where(
-              and(
-                inArray(outboxEvents.id, processed),
-                isNull(outboxEvents.processedAt),
-              ),
-            );
-        }
-        for (const failure of failures) {
-          await tx
-            .update(outboxEvents)
-            .set({
-              attempts: sql`${outboxEvents.attempts} + 1`,
-              lastError: failure.error,
-              nextAttemptAt: failure.nextAttemptAt,
-              failedAt: failure.nextAttemptAt === null ? now : null,
-              claimedAt: null,
-              claimedBy: null,
-            })
-            .where(
-              and(
-                eq(outboxEvents.id, failure.id),
-                isNull(outboxEvents.processedAt),
-                isNull(outboxEvents.failedAt),
-              ),
-            );
-        }
-      });
+      await withWriteLock(this.db, () =>
+        this.db.transaction(async (tx) => {
+          if (processed.length > 0) {
+            await tx
+              .update(outboxEvents)
+              .set({ processedAt: now, claimedAt: null, claimedBy: null })
+              .where(
+                and(
+                  inArray(outboxEvents.id, processed),
+                  isNull(outboxEvents.processedAt),
+                ),
+              );
+          }
+          for (const failure of failures) {
+            await tx
+              .update(outboxEvents)
+              .set({
+                attempts: sql`${outboxEvents.attempts} + 1`,
+                lastError: failure.error,
+                nextAttemptAt: failure.nextAttemptAt,
+                failedAt: failure.nextAttemptAt === null ? now : null,
+                claimedAt: null,
+                claimedBy: null,
+              })
+              .where(
+                and(
+                  eq(outboxEvents.id, failure.id),
+                  isNull(outboxEvents.processedAt),
+                  isNull(outboxEvents.failedAt),
+                ),
+              );
+          }
+        }),
+      );
     });
   }
 
   async pruneProcessed(olderThan: Date): Promise<{ deleted: number }> {
     return mapDbError("Failed to prune processed outbox events", async () => {
-      const rows = await this.db
-        .delete(outboxEvents)
-        .where(
-          and(
-            isNotNull(outboxEvents.processedAt),
-            lt(outboxEvents.processedAt, olderThan),
-          ),
-        )
-        .returning({ id: outboxEvents.id });
+      const rows = await withWriteLock(this.db, () =>
+        this.db
+          .delete(outboxEvents)
+          .where(
+            and(
+              isNotNull(outboxEvents.processedAt),
+              lt(outboxEvents.processedAt, olderThan),
+            ),
+          )
+          .returning({ id: outboxEvents.id }),
+      );
       return { deleted: rows.length };
     });
   }

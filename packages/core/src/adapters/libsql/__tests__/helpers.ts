@@ -44,7 +44,6 @@ export async function createTestContainer(): Promise<TestContainer> {
   const client = createLibsqlClient({ url: `file:${dbPath}` });
   await client.execute("PRAGMA journal_mode = WAL");
   await client.execute("PRAGMA foreign_keys = ON");
-  await client.execute("PRAGMA busy_timeout = 5000");
 
   if (!existsSync(path.join(MIGRATIONS_DIR, "meta/_journal.json"))) {
     throw new Error(

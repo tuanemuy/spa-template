@@ -1,4 +1,4 @@
-import * as schema from "@repo/core/adapters/d1/schema";
+import * as schema from "@repo/core/adapters/libsql/schema";
 import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it } from "vitest";
@@ -62,7 +62,7 @@ describe("concurrent deleteTodo", () => {
       //   - the loser hits the OCC guard   → ConflictError on the
       //     `_occ_guard` CHECK violation     (interleaving B).
       // Both indicate "the row was already deleted by the racing peer".
-      // The non-determinism is inherent to D1's deferred-batch model
+      // The non-determinism is inherent to the deferred-batch model
       // (no interactive transactions); the OCC token contract still
       // holds — both UoWs go through `findById` and the loser
       // is caught either before or at flush time.
