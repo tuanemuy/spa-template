@@ -1,76 +1,59 @@
-"use client";
-
-import type { TodoView } from "@repo/core/application/todo/view";
-import { useRouter } from "@tanstack/react-router";
-import { useServerFn } from "@tanstack/react-start";
-import { useActionState, useId, useState } from "react";
+import { type FormEvent, useId, useState } from "react";
 import { displayError } from "@/presentation/errorDisplay";
 import {
-  extractSerializedError,
   type SerializedError,
-} from "@/presentation/errorResponse";
-import { TODO_TITLE_MAX_LENGTH } from "../schema";
-import { createTodoFn } from "./action";
+  serializeError,
+} from "@/presentation/serializedError";
+import { validateInput } from "@/presentation/validator";
+import { useRuntime } from "@/store/context";
+import { createTodoSchema, TODO_TITLE_MAX_LENGTH } from "../schema";
 
-type FormState = { error: SerializedError | null };
+const validateCreateTodo = validateInput(createTodoSchema);
 
-const initialState: FormState = { error: null };
-
-type Props = {
-  // Dispatched into the parent's optimistic list so the new row shows before
-  // the server confirms; reverts automatically if the action throws.
-  onOptimisticAdd: (todo: TodoView) => void;
-};
-
-export function CreateTodoForm({ onOptimisticAdd }: Props) {
-  const router = useRouter();
-  const createTodo = useServerFn(createTodoFn);
+/**
+ * Add form. Submitting validates the input at the transport boundary,
+ * dispatches the optimistic action, and clears the field immediately —
+ * the new row is already in the list by the time this returns. A
+ * persistence failure surfaces afterwards and the row disappears again.
+ */
+export function CreateTodoForm() {
+  const { actions } = useRuntime();
   const [title, setTitle] = useState("");
+  const [error, setError] = useState<SerializedError | null>(null);
   const titleId = useId();
   const titleErrorId = useId();
   const summaryErrorId = useId();
 
-  const [state, formAction, isPending] = useActionState<FormState, FormData>(
-    async (_prev, formData) => {
-      const value = String(formData.get("title") ?? "");
-      try {
-        // Placeholder row shown until `router.invalidate()` replaces it with
-        // the server-assigned record; the temp id only has to be unique within
-        // the optimistic list, never persisted.
-        const now = new Date().toISOString();
-        onOptimisticAdd({
-          id: `optimistic-${crypto.randomUUID()}`,
-          title: value.trim(),
-          status: "active",
-          createdAt: now,
-          updatedAt: now,
-        });
-        await createTodo({ data: { title: value } });
-        setTitle("");
-        await router.invalidate();
-        return { error: null };
-      } catch (error) {
-        return { error: extractSerializedError(error) };
-      }
-    },
-    initialState,
-  );
+  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError(null);
+
+    let input: { title: string };
+    try {
+      input = validateCreateTodo({ title });
+    } catch (cause) {
+      setError(serializeError(cause));
+      return;
+    }
+
+    const { transaction } = actions.createTodo(input.title);
+    setTitle("");
+    transaction.isPersisted.promise.catch((cause: unknown) => {
+      setError(serializeError(cause));
+    });
+  };
 
   const titleFieldErrors =
-    state.error?.kind === "validation"
-      ? state.error.fieldErrors?.title
-      : undefined;
+    error?.kind === "validation" ? error.fieldErrors?.title : undefined;
   const titleErrorMessage =
     titleFieldErrors !== undefined && titleFieldErrors.length > 0
       ? titleFieldErrors[0]
       : "";
   const summaryMessage =
-    state.error !== null && titleFieldErrors === undefined
-      ? displayError(state.error)
-      : "";
+    error !== null && titleFieldErrors === undefined ? displayError(error) : "";
 
   return (
-    <form action={formAction}>
+    <form onSubmit={onSubmit}>
       <label htmlFor={titleId}>タイトル</label>
       <input
         id={titleId}
@@ -78,7 +61,6 @@ export function CreateTodoForm({ onOptimisticAdd }: Props) {
         type="text"
         value={title}
         onChange={(event) => setTitle(event.target.value)}
-        disabled={isPending}
         maxLength={TODO_TITLE_MAX_LENGTH}
         required
         aria-invalid={titleFieldErrors !== undefined}
@@ -87,8 +69,8 @@ export function CreateTodoForm({ onOptimisticAdd }: Props) {
       <p id={titleErrorId} className="text-red-500" aria-live="polite">
         {titleErrorMessage}
       </p>
-      <button type="submit" disabled={isPending || title.trim().length === 0}>
-        {isPending ? "作成中..." : "追加"}
+      <button type="submit" disabled={title.trim().length === 0}>
+        追加
       </button>
       <p id={summaryErrorId} className="text-red-500" aria-live="polite">
         {summaryMessage}

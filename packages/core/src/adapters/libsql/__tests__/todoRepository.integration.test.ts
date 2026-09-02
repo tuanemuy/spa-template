@@ -167,26 +167,23 @@ describe("LibsqlTodoRepository (integration)", () => {
     expect(rows).toHaveLength(1);
   });
 
-  it("findPage returns paged results in (createdAt desc, id desc) order", async () => {
+  it("findAll returns every todo in id-descending (newest first) order", async () => {
     const c = await openContainer();
-    const earlier = new Date("2026-01-01T00:00:00.000Z");
-    const later = new Date("2026-01-02T00:00:00.000Z");
+    const now = new Date("2026-01-01T00:00:00.000Z");
 
-    const { entity: a } = Todo.create(
-      { id: nextTodoId(), title: "a" },
-      earlier,
-    );
-    const { entity: b } = Todo.create({ id: nextTodoId(), title: "b" }, later);
+    // `nextTodoId()` is monotonic, so `b` sorts above `a` by id alone —
+    // no timestamp is consulted.
+    const { entity: a } = Todo.create({ id: nextTodoId(), title: "a" }, now);
+    const { entity: b } = Todo.create({ id: nextTodoId(), title: "b" }, now);
 
     await c.unitOfWorkProvider.run(async ({ todoRepository }) => {
       await todoRepository.insert(a);
       await todoRepository.insert(b);
     });
 
-    const page = await c.unitOfWorkProvider.run(async ({ todoRepository }) =>
-      todoRepository.findPage({ page: 1, limit: 10 }),
+    const all = await c.unitOfWorkProvider.run(async ({ todoRepository }) =>
+      todoRepository.findAll(),
     );
-    expect(page.count).toBe(2);
-    expect(page.items.map((t) => t.title)).toEqual(["b", "a"]);
+    expect(all.map((t) => t.title)).toEqual(["b", "a"]);
   });
 });

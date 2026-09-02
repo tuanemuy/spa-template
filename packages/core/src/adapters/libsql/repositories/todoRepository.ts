@@ -5,10 +5,6 @@ import {
 } from "@repo/core/application/errors";
 import type { IdGenerator } from "@repo/core/application/ports/idGenerator";
 import type {
-  Pagination,
-  PaginationResult,
-} from "@repo/core/domain/common/pagination";
-import type {
   ExpectedVersion,
   Versioned,
 } from "@repo/core/domain/common/transactionalRepository";
@@ -16,7 +12,7 @@ import { isRehydrationError } from "@repo/core/domain/error";
 import { Todo } from "@repo/core/domain/todo/entity";
 import type { TodoRepository } from "@repo/core/domain/todo/ports/todoRepository";
 import type { TodoId } from "@repo/core/domain/todo/valueObject";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { Database } from "../client";
 import type { PendingBatch } from "../pendingBatch";
 import { todos } from "../schema";
@@ -77,35 +73,10 @@ export class LibsqlTodoRepository implements TodoRepository {
     });
   }
 
-  findPage(pagination: Pagination): Promise<PaginationResult<Todo>> {
-    return mapDbError("Failed to page todos", async () => {
-      const offset = (pagination.page - 1) * pagination.limit;
-      // `count(*) over()` projects the unwindowed total onto each row
-      // so items + total come from one statement (no off-by-one window).
-      const rows = await this.db
-        .select({
-          row: todos,
-          total: sql<number>`count(*) over()`,
-        })
-        .from(todos)
-        .orderBy(desc(todos.createdAt), desc(todos.id))
-        .limit(pagination.limit)
-        .offset(offset);
-
-      if (rows.length === 0) {
-        const countRows = await this.db
-          .select({ count: sql<number>`count(*)` })
-          .from(todos);
-        return {
-          items: [],
-          count: Number(countRows[0]?.count ?? 0),
-        };
-      }
-
-      return {
-        items: rows.map(({ row }) => this.toTodo(row)),
-        count: Number(rows[0].total),
-      };
+  findAll(): Promise<readonly Todo[]> {
+    return mapDbError("Failed to list todos", async () => {
+      const rows = await this.db.select().from(todos).orderBy(desc(todos.id));
+      return rows.map((row) => this.toTodo(row));
     });
   }
 

@@ -13,7 +13,6 @@ import type {
   RequestContainer,
   WorkerContainer,
 } from "@repo/core/application/di/types";
-import { content } from "@repo/core/config";
 import { afterEach, beforeEach } from "vitest";
 
 export type TestContainer = RequestContainer &
@@ -23,10 +22,6 @@ export type TestContainer = RequestContainer &
 export async function createTestContainer(): Promise<TestContainer> {
   const libsql = await createLibsqlTestContainer();
   return {
-    config: {
-      ...content,
-      appUrl: "http://localhost:3000",
-    },
     unitOfWorkProvider: libsql.unitOfWorkProvider,
     outboxRepository: libsql.outboxRepository,
     idempotencyStore: libsql.idempotencyStore,

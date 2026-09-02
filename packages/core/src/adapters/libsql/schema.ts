@@ -1,4 +1,4 @@
-import { desc, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import {
   check,
   index,
@@ -11,23 +11,17 @@ import {
 // with outbox `occurred_at` and the UUIDv7 monotonic ordering encoded
 // in `id`. All timestamps come from the application `Clock` (no SQL
 // defaults) so fakes can freeze time deterministically.
-export const todos = sqliteTable(
-  "todos",
-  {
-    id: text("id").primaryKey(),
-    title: text("title").notNull(),
-    status: text("status").notNull(),
-    version: integer("version").notNull().default(0),
-    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-  },
-  (table) => [
-    // Backs `findPage`'s `ORDER BY created_at DESC, id DESC` paging key.
-    // Without this the planner falls back to a sort over the full table
-    // once the row count grows past the cache.
-    index("idx_todos_created_id").on(desc(table.createdAt), desc(table.id)),
-  ],
-);
+//
+// `findAll` orders by `id` alone — UUIDv7 encodes creation time, so the
+// primary key already serves as the creation-order index.
+export const todos = sqliteTable("todos", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  status: text("status").notNull(),
+  version: integer("version").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
 
 export const outboxEvents = sqliteTable(
   "outbox_events",

@@ -4,7 +4,7 @@ import {
   EventId,
 } from "@repo/core/domain/common/event";
 import type { TodoEvent } from "@repo/core/domain/todo/events";
-import type { WorkerContainer } from "../di/types";
+import type { RelayContainer } from "../di/types";
 import type { OutboxEntry, OutboxFailure } from "../ports/outboxRepository";
 import { todoEventDecoders } from "../todo/eventDecoders";
 
@@ -162,7 +162,7 @@ function describeError(error: unknown): string {
 }
 
 export async function processOutboxEvents(
-  container: WorkerContainer,
+  container: RelayContainer,
   dispatch: EventDispatcher,
   options: ProcessOutboxEventsOptions = {},
 ): Promise<{ processed: number }> {
@@ -184,7 +184,7 @@ export async function processOutboxEvents(
 }
 
 async function processOutboxBatch(
-  container: WorkerContainer,
+  container: RelayContainer,
   dispatch: EventDispatcher,
   options: ProcessOutboxEventsOptions,
 ): Promise<{ processed: number }> {

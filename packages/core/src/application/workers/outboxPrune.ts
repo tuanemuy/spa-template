@@ -1,4 +1,4 @@
-import type { WorkerContainer } from "../di/types";
+import type { RelayContainer } from "../di/types";
 
 // Retain processed outbox rows for one week before the daily pruner
 // sweeps them. Quarantined rows (`failed_at IS NOT NULL`) are out of
@@ -10,7 +10,7 @@ export type PruneOutboxOptions = {
 };
 
 export async function pruneOutbox(
-  container: WorkerContainer,
+  container: RelayContainer,
   options: PruneOutboxOptions,
 ): Promise<{ deleted: number }> {
   const { clock, logger, outboxRepository } = container;

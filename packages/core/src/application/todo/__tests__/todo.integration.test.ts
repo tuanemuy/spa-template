@@ -1,23 +1,49 @@
 import * as schema from "@repo/core/adapters/libsql/schema";
+import { isBusinessRuleError } from "@repo/core/domain/error";
 import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it } from "vitest";
+import { FakeIdGenerator } from "../../__tests__/fakes";
 import { setupTestContainer } from "../../__tests__/helpers";
 import { isConflictError, isNotFoundError } from "../../errors";
 import { changeTodoStatus } from "../changeTodoStatus";
 import { createTodo } from "../createTodo";
 import { deleteTodo } from "../deleteTodo";
-import { listTodos } from "../listTodos";
+
+// Todo ids are minted by the caller (the store, in the browser), so the
+// tests pre-mint deterministic UUIDv7-shaped ids here.
+const ids = new FakeIdGenerator();
 
 describe("createTodo integration", () => {
   const getContainer = setupTestContainer();
+
+  it("rejects an id that does not match the deployment's id format", async () => {
+    const container = getContainer();
+
+    let caught: unknown;
+    try {
+      await createTodo({
+        container,
+        input: { id: "not-a-uuid", title: "bad id" },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isBusinessRuleError(caught)).toBe(true);
+    if (isBusinessRuleError(caught)) {
+      expect(caught.code).toBe("TODO_INVALID_ID");
+    }
+
+    const rows = await container.db.select().from(schema.todos);
+    expect(rows).toHaveLength(0);
+  });
 
   it("commits todo + outbox entry in the same transaction", async () => {
     const container = getContainer();
 
     const { todo } = await createTodo({
       container,
-      input: { title: "atomic" },
+      input: { id: ids.next(), title: "atomic" },
     });
 
     const rows = await container.db.select().from(schema.todos);
@@ -38,7 +64,7 @@ describe("concurrent deleteTodo", () => {
     const container = getContainer();
     const { todo } = await createTodo({
       container,
-      input: { title: "race" },
+      input: { id: ids.next(), title: "race" },
     });
 
     const results = await Promise.allSettled([
@@ -82,7 +108,7 @@ describe("concurrent changeTodoStatus", () => {
     const container = getContainer();
     const { todo } = await createTodo({
       container,
-      input: { title: "race-status" },
+      input: { id: ids.next(), title: "race-status" },
     });
 
     const results = await Promise.allSettled([
@@ -111,7 +137,7 @@ describe("concurrent changeTodoStatus", () => {
     const container = getContainer();
     const { todo: created } = await createTodo({
       container,
-      input: { title: "stale-read" },
+      input: { id: ids.next(), title: "stale-read" },
     });
 
     const staleId = TodoId.create(created.id);
@@ -162,65 +188,24 @@ describe("concurrent changeTodoStatus", () => {
   });
 });
 
-describe("listTodos", () => {
+describe("findAll through the unit of work", () => {
   const getContainer = setupTestContainer();
 
-  it("returns todos ordered by createdAt descending", async () => {
+  it("returns todos newest first by id and does not produce outbox events", async () => {
     const container = getContainer();
 
-    const base = new Date("2026-01-01T00:00:00.000Z");
-    const id1 = "019db000-0000-7000-8000-000000000001";
-    const id2 = "019db000-0000-7000-8000-000000000002";
-    const id3 = "019db000-0000-7000-8000-000000000003";
-    const now = new Date();
-    await container.db.insert(schema.todos).values([
-      {
-        id: id1,
-        title: "t-0",
-        status: "active",
-        version: 0,
-        createdAt: base,
-        updatedAt: now,
-      },
-      {
-        id: id2,
-        title: "t-5",
-        status: "active",
-        version: 0,
-        createdAt: new Date(base.getTime() + 5_000),
-        updatedAt: now,
-      },
-      {
-        id: id3,
-        title: "t-10",
-        status: "active",
-        version: 0,
-        createdAt: new Date(base.getTime() + 10_000),
-        updatedAt: now,
-      },
-    ]);
-
-    const { todos: result } = await listTodos({
-      container,
-      input: { page: 1, limit: 20 },
-    });
-
-    expect(result).toHaveLength(3);
-    expect(result[0]?.id).toBe(id3);
-    expect(result[1]?.id).toBe(id2);
-    expect(result[2]?.id).toBe(id1);
-  });
-
-  it("does not produce outbox events (readonly operation)", async () => {
-    const container = getContainer();
-
-    await createTodo({ container, input: { title: "seed" } });
+    const first = ids.next();
+    const second = ids.next();
+    await createTodo({ container, input: { id: first, title: "first" } });
+    await createTodo({ container, input: { id: second, title: "second" } });
 
     const beforeRows = await container.db.select().from(schema.outboxEvents);
     const beforeCount = beforeRows.length;
 
-    await listTodos({ container, input: { page: 1, limit: 20 } });
-    await listTodos({ container, input: { page: 1, limit: 20 } });
+    const all = await container.unitOfWorkProvider.run(({ todoRepository }) =>
+      todoRepository.findAll(),
+    );
+    expect(all.map((todo) => todo.id)).toEqual([second, first]);
 
     const afterRows = await container.db.select().from(schema.outboxEvents);
     expect(afterRows).toHaveLength(beforeCount);

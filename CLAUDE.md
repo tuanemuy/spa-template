@@ -23,12 +23,13 @@ A future app (MCP server, CLI, …) is a new `apps/*` package that declares `"@r
 
 ## Development Commands
 
-Run from the repo root — root scripts delegate to `@repo/web` where relevant:
+Run from the repo root — root scripts delegate to `@repo/web` / `@repo/core` where relevant:
 
-- `pnpm dev` / `pnpm build` / `pnpm start`
+- `pnpm dev` / `pnpm build` / `pnpm preview` (Vite, CSR)
 - `pnpm lint` / `pnpm lint:fix` / `pnpm format` / `pnpm format:check` (Biome, whole repo)
 - `pnpm typecheck` (root `tsgo` for the vitest configs + `pnpm -r typecheck` across packages)
-- `pnpm test` / `pnpm test:unit` / `pnpm test:integration` (vitest runs at the root, spanning `apps/web` and `packages/core`)
+- `pnpm test` / `pnpm test:unit` / `pnpm test:integration` (vitest runs at the root, spanning `apps/web` and `packages/core`; the IndexedDB adapter runs in Node against `fake-indexeddb`, the libSQL adapter against per-test temp files)
+- `pnpm db:generate` (drizzle-kit, libSQL schema → `packages/core/src/adapters/libsql/migrations`)
 - Web-only scripts not delegated at the root: `pnpm --filter @repo/web <script>` (or run inside `apps/web`)
 
 After changes: `pnpm typecheck && pnpm lint:fix && pnpm format`.
@@ -82,11 +83,10 @@ Each of these is enforced in code and documented in library-level JSDoc at the r
 
 ## Reference runtimes
 
-The repository is mid-migration to an IndexedDB-centred local-first SPA with a thin sync server — see `docs/architecture_spa.md` for the decision record and the phase plan. Phase 1 (pruning the Cloudflare / Durable Objects / AWS / GCP runtimes and `infra/`) is done; the remaining runtime is Node.js + libSQL, which becomes the sync server's persistence in Phase 4.
+The repository is mid-migration to an IndexedDB-centred local-first SPA with a thin sync server — see `docs/architecture_spa.md` for the decision record and the phase plan. Phases 1–2 are done: the Cloudflare / AWS / GCP runtimes and the TanStack Start server are gone, and `apps/web` is a CSR app whose reads and writes go to IndexedDB. The Frontend section above still describes the pre-migration RSC design and is rewritten in Phase 7; until then `docs/architecture_spa.md` is authoritative for the frontend.
 
-- **Node**: `apps/web/app/server.node.ts` (fetch handler + boot), `apps/web/app/worker/node/runner.ts` (single-process orchestrator of relay / consumer / pruner / dlq), `apps/web/scripts/listen.node.ts` (production launcher), `apps/web/scripts/migrate.node.ts` (libSQL migrator). Wired by `packages/core/src/application/di/serverNode.ts`.
-
-Operational guidance lives in `docs/runtime_node.md`.
+- **Browser**: `apps/web/app/main.tsx` boots via `apps/web/app/store/runtime.ts` → `packages/core/src/application/di/browser.ts` (`createBrowserContainer`), which opens the workspace database through `packages/core/src/adapters/indexeddb/`. `apps/web/app/store/` holds the TanStack DB read model (`todoCollection.ts`), the optimistic actions that call usecases (`todoActions.ts`), and the live-query hooks (`todoQueries.ts`).
+- **libSQL**: `packages/core/src/adapters/libsql/` and `adapters/node/` are kept for the Phase 4 sync server and are exercised only by integration tests until then. `docs/runtime_node.md` describes the removed Node server and is rewritten in Phase 7.
 
 ## Examples
 

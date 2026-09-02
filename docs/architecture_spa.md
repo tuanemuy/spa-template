@@ -235,7 +235,7 @@ UI event
 
 Cloudflare / Durable Objects / AWS / GCP のランタイムと `infra/` を削除し、`packages/core` を domain / application / lib / adapters(libsql, node) の状態にする。
 
-### Phase 2: walking skeleton
+### Phase 2: walking skeleton（完了）
 
 `applyTodoEvent`、port の追加、`CreateTodoInput.id`、`adapters/indexeddb/`、`di/browser.ts` を実装し、`apps/web` を TanStack Router 単体の CSR に組み替える。起動 → IDB からハイドレート → 一覧描画 → toggle が `todos` と `outbox` に同一トランザクションで書かれる → リロードしても残る、を縦に通す。
 
@@ -245,6 +245,15 @@ Cloudflare / Durable Objects / AWS / GCP のランタイムと `infra/` を削�
 - `id` だけを射影した list query が title の変更で再 emit しないこと
 - `fn` の throw で UoW が abort し、`todos` と `outbox` のどちらにも書き込みが残らないこと
 - outbox の `seq` が挿入順に単調増加すること
+
+実装時の補足:
+
+- add も Phase 2 で移植した。`CreateTodoInput.id` の変更が Phase 2 に置かれている以上、採番元である store の create action まで通さないと walking skeleton が空のまま終わるため。rename / delete の UI は Phase 3 のまま。
+- IDB 版 `OutboxRepository` は現行 port の 4 メソッド（`save` / `claimPending` / `finalize` / `pruneProcessed`）をすべて実装した。`claimPending` は行単位で、aggregate 単位の claim / quarantine と `requeueQuarantined` / `discardQuarantined` は Phase 3 で足す。
+- `BrowserContainer.todoRepository` は `Pick<TodoRepository, "findAll">` に絞った。行の再読（Phase 3 の `changed` 受信）に必要な read-only の by-id 読みは、そのとき port に足す。
+- `application/di/serverNode.ts` と `env.ts` は削除した。Node サーバーの entry point がなくなり参照元が消えたため。Phase 4 の `di/syncServer.ts` が同じ役割を担う。`drizzle.config.ts` と `db:generate` は `packages/core` に移した。
+- libSQL の `todos` から `(created_at, id)` の index を落とした（migration `0001`）。並びは `id` の降順のみ。
+- 起動時の `navigator.storage.persist()` は `apps/web/app/store/runtime.ts` が要求する。core の `adapters/indexeddb/` は `indexedDB` 以外の DOM API に触れない。
 
 ### Phase 3: 全ミューテーションと outbox
 

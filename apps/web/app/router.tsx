@@ -1,9 +1,9 @@
-import { createRouter } from "@tanstack/react-router";
+import { createRouter as createTanStackRouter } from "@tanstack/react-router";
 import { RoutePendingFallback } from "./components/ui/RoutePendingFallback";
 import { routeTree } from "./routeTree.gen";
 
-export function getRouter() {
-  return createRouter({
+export function createRouter() {
+  return createTanStackRouter({
     routeTree,
     scrollRestoration: true,
     defaultPreload: "intent",
@@ -17,6 +17,6 @@ export function getRouter() {
 
 declare module "@tanstack/react-router" {
   interface Register {
-    router: ReturnType<typeof getRouter>;
+    router: ReturnType<typeof createRouter>;
   }
 }

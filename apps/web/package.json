@@ -4,27 +4,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm dev:node",
-    "dev:node": "vite dev --config vite.config.node.ts",
-    "build": "pnpm build:node",
-    "build:node": "vite build --config vite.config.node.ts",
-    "start": "pnpm start:node",
-    "start:node": "tsx --env-file-if-exists=.env scripts/listen.node.ts",
-    "start:node:prod": "node --env-file-if-exists=.env scripts/listen.node.mjs",
-    "preview": "vite preview --config vite.config.node.ts",
-    "typecheck": "tsgo",
-    "db:migrate": "pnpm db:migrate:node",
-    "db:migrate:node": "tsx --env-file-if-exists=.env scripts/migrate.node.ts",
-    "db:generate": "pnpm db:generate:node",
-    "db:generate:node": "drizzle-kit generate --config=./drizzle.libsql.config.ts"
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsgo"
   },
   "dependencies": {
     "@repo/core": "workspace:*",
-    "@hono/node-server": "^2.0.2",
-    "@libsql/client": "^0.17.3",
+    "@tanstack/db": "^0.8.7",
+    "@tanstack/react-db": "^0.3.7",
     "@tanstack/react-router": "^1.169.2",
-    "@tanstack/react-start": "^1.167.65",
-    "drizzle-orm": "^0.45.2",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "zod": "^4.4.3"
@@ -32,14 +21,15 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.0",
     "@tanstack/react-router-devtools": "^1.166.13",
+    "@tanstack/router-plugin": "^1.168.35",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^25.7.0",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
-    "@vitejs/plugin-rsc": "^0.5.26",
-    "drizzle-kit": "^0.31.10",
+    "fake-indexeddb": "^6.2.5",
+    "jsdom": "^30.0.1",
     "tailwindcss": "^4.3.0",
-    "tsx": "^4.21.0",
     "vite": "^8.0.12"
   }
 }

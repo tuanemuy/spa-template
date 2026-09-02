@@ -9,11 +9,7 @@
   },
   "scripts": {
     "dev": "pnpm --filter @repo/web dev",
-    "dev:node": "pnpm --filter @repo/web dev:node",
     "build": "pnpm --filter @repo/web build",
-    "build:node": "pnpm --filter @repo/web build:node",
-    "start": "pnpm --filter @repo/web start",
-    "start:node": "pnpm --filter @repo/web start:node",
     "preview": "pnpm --filter @repo/web preview",
     "typecheck": "tsgo && pnpm -r typecheck",
     "lint": "biome lint",
@@ -22,12 +18,8 @@
     "format:check": "biome format",
     "test": "pnpm test:unit && pnpm test:integration",
     "test:unit": "vitest run",
-    "test:integration": "pnpm test:integration:node",
-    "test:integration:node": "pnpm db:generate:node && vitest run --config vitest.config.integration.node.ts",
-    "db:migrate": "pnpm --filter @repo/web db:migrate",
-    "db:migrate:node": "pnpm --filter @repo/web db:migrate:node",
-    "db:generate": "pnpm --filter @repo/web db:generate",
-    "db:generate:node": "pnpm --filter @repo/web db:generate:node"
+    "test:integration": "pnpm db:generate && vitest run --config vitest.config.integration.ts",
+    "db:generate": "pnpm --filter @repo/core db:generate"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.15",

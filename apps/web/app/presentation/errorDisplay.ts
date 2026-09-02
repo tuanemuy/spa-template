@@ -1,7 +1,7 @@
 import {
-  extractSerializedError,
   type SerializedError,
-} from "@/presentation/errorResponse";
+  serializeError,
+} from "@/presentation/serializedError";
 
 function renderConflictMessage(code: string | null): string {
   switch (code) {
@@ -48,14 +48,14 @@ export function renderErrorMessage(error: SerializedError): string {
       return error.message;
     }
     case "system":
-      return "システムエラーが発生しました";
+      return "ローカルデータベースでエラーが発生しました";
     case "unknown":
       return "エラーが発生しました";
   }
 }
 
 export function displayError(error: unknown): string {
-  return renderErrorMessage(extractSerializedError(error));
+  return renderErrorMessage(serializeError(error));
 }
 
 export function sanitizeRouteError(error: unknown): string {
@@ -64,5 +64,5 @@ export function sanitizeRouteError(error: unknown): string {
   } else {
     console.error("Route error");
   }
-  return renderErrorMessage(extractSerializedError(error));
+  return renderErrorMessage(serializeError(error));
 }
