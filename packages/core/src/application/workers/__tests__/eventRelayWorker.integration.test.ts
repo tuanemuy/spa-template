@@ -103,13 +103,14 @@ describe("processOutboxEvents", () => {
 
   it("respects the batchSize option", async () => {
     const container = getContainer();
-    const id = nextTodoId();
     const title = TodoTitle.create("batched");
+    // Three aggregates: the cap applies across aggregates, never inside
+    // one (an aggregate's events are always claimed together).
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([
-        TodoEvents.created(id, title, T0),
-        TodoEvents.toggled(id, true, T0),
-        TodoEvents.deleted(id, T0),
+        TodoEvents.created(nextTodoId(), title, T0),
+        TodoEvents.created(nextTodoId(), title, T0),
+        TodoEvents.created(nextTodoId(), title, T0),
       ]);
     });
 
@@ -551,5 +552,140 @@ describe("processOutboxEvents", () => {
     expect(rows[1]?.processedAt).toBeNull();
     expect(rows[1]?.attempts).toBe(1);
     expect(rows[1]?.lastError).toMatch(/no outcome/);
+  });
+});
+
+describe("processOutboxEvents: unreachable / permanent outcomes", () => {
+  const getContainer = setupTestContainer();
+
+  const makeAllUnreachable = (): EventDispatcher =>
+    vi.fn(async (events: readonly DomainEvent[]) =>
+      events.map((event) => ({ kind: "unreachable" as const, id: event.id })),
+    );
+
+  it("releases the claim on unreachable without spending the retry budget", async () => {
+    const container = getContainer();
+    const logger = new FakeLogger();
+    const containerWithLogger = { ...container, logger };
+    const id = nextTodoId();
+    const title = TodoTitle.create("offline");
+    await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
+      collectEvents([TodoEvents.created(id, title, T0)]);
+    });
+
+    const offline = makeAllUnreachable();
+    const first = await processOutboxEvents(containerWithLogger, offline);
+    expect(first.processed).toBe(0);
+    expect(offline).toHaveBeenCalledTimes(1);
+
+    const rows = await container.db.select().from(schema.outboxEvents);
+    const row = rows[0];
+    if (!row) return;
+    expect(row.attempts).toBe(0);
+    expect(row.nextAttemptAt).toBeNull();
+    expect(row.failedAt).toBeNull();
+    expect(row.lastError).toBeNull();
+    expect(row.claimedAt).toBeNull();
+    expect(logger.byLevel("error")).toHaveLength(0);
+
+    // The very next tick retries it — no backoff was scheduled.
+    const online = makeAllSucceed();
+    const second = await processOutboxEvents(containerWithLogger, online);
+    expect(second.processed).toBe(1);
+    expect(online).toHaveBeenCalledTimes(1);
+  });
+
+  it("quarantines the aggregate on permanent regardless of attempts and reports it to onFinalized", async () => {
+    const container = getContainer();
+    const logger = new FakeLogger();
+    const containerWithLogger = { ...container, logger };
+    const id = nextTodoId();
+    const other = nextTodoId();
+    const title = TodoTitle.create("rejected");
+    await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
+      collectEvents([
+        TodoEvents.created(id, title, T0),
+        TodoEvents.toggled(id, true, T0),
+        TodoEvents.created(other, title, T0),
+      ]);
+    });
+
+    const detail = { seq: 7, aggregateId: id, snapshot: null };
+    const dispatch = vi.fn(async (events: readonly DomainEvent[]) =>
+      events.map((event) =>
+        event.type === "todo.created" && event.aggregateId === id
+          ? {
+              kind: "permanent" as const,
+              id: event.id,
+              error: new Error("title too long"),
+              detail,
+            }
+          : event.aggregateId === id
+            ? { kind: "unreachable" as const, id: event.id }
+            : { kind: "success" as const, id: event.id },
+      ),
+    );
+    const onFinalized = vi.fn();
+    const { processed } = await processOutboxEvents(
+      containerWithLogger,
+      dispatch,
+      { maxAttempts: 10, onFinalized },
+    );
+
+    expect(processed).toBe(1);
+    const rows = await container.db
+      .select()
+      .from(schema.outboxEvents)
+      .orderBy(asc(schema.outboxEvents.createdAt), asc(schema.outboxEvents.id));
+    const [created, toggled, otherCreated] = rows;
+    expect(created?.failedAt).toBeInstanceOf(Date);
+    expect(created?.attempts).toBe(1);
+    expect(created?.lastError).toMatch(/title too long/);
+    // Cascaded: never failed itself, held back with its aggregate.
+    expect(toggled?.failedAt).toBeInstanceOf(Date);
+    expect(toggled?.attempts).toBe(0);
+    expect(otherCreated?.processedAt).toBeInstanceOf(Date);
+
+    expect(onFinalized).toHaveBeenCalledTimes(1);
+    const batch = onFinalized.mock.calls[0]?.[0];
+    expect(batch?.processed).toEqual([otherCreated?.id]);
+    expect(batch?.released).toEqual([toggled?.id]);
+    expect(batch?.failed).toEqual([]);
+    expect(batch?.permanent).toEqual([
+      { id: created?.id, type: "todo.created", aggregateId: id, detail },
+    ]);
+    expect(
+      logger
+        .byLevel("error")
+        .some((e) => /rejected permanently/.test(e.message)),
+    ).toBe(true);
+  });
+
+  it("logs and survives a throwing onFinalized hook", async () => {
+    const container = getContainer();
+    const logger = new FakeLogger();
+    const containerWithLogger = { ...container, logger };
+    await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
+      collectEvents([
+        TodoEvents.created(nextTodoId(), TodoTitle.create("hook"), T0),
+      ]);
+    });
+
+    const { processed } = await processOutboxEvents(
+      containerWithLogger,
+      makeAllSucceed(),
+      {
+        onFinalized: () => {
+          throw new Error("hook exploded");
+        },
+      },
+    );
+
+    expect(processed).toBe(1);
+    const rows = await container.db.select().from(schema.outboxEvents);
+    expect(rows[0]?.processedAt).toBeInstanceOf(Date);
+    expect(
+      logger.byLevel("error").some((e) => /onFinalized/.test(e.message)),
+    ).toBe(true);
   });
 });

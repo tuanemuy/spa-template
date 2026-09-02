@@ -1,12 +1,18 @@
 import type { BrowserContainer } from "@repo/core/application/di/types";
 import { type TodoView, toTodoView } from "@repo/core/application/todo/view";
+import { TodoState } from "@repo/core/domain/todo/applyEvent";
+import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { type Collection, createCollection } from "@tanstack/db";
 
 export type TodoCollection = Collection<TodoView, string>;
 
 type SyncWriter = Readonly<{
   begin: (options?: { immediate?: boolean }) => void;
-  write: (message: { type: "insert" | "update"; value: TodoView }) => void;
+  write: (
+    message:
+      | { type: "insert" | "update"; value: TodoView }
+      | { type: "delete"; key: string },
+  ) => void;
   commit: () => unknown;
 }>;
 
@@ -15,13 +21,17 @@ type SyncWriter = Readonly<{
  *
  * The UI subscribes to this collection's live queries and never reads
  * IndexedDB directly. Writes flow the other way round — a usecase commits
- * to IndexedDB inside its unit of work, then `confirm` publishes the
- * committed rows into the collection's synced layer, which is what
- * releases the optimistic state the action applied on `onMutate`.
+ * to IndexedDB inside its unit of work, then `confirm` / `confirmDeleted`
+ * publish the committed result into the collection's synced layer, which
+ * is what releases the optimistic state the action applied on `onMutate`.
+ * `refresh` is the cross-tab path: another tab reported these aggregates
+ * as changed, so re-read them from IndexedDB and reconcile.
  */
 export type TodoStore = Readonly<{
   collection: TodoCollection;
   confirm: (todos: readonly TodoView[]) => void;
+  confirmDeleted: (ids: readonly string[]) => void;
+  refresh: (ids: readonly string[]) => Promise<void>;
 }>;
 
 export type TodoStoreDeps = Pick<BrowserContainer, "todoRepository">;
@@ -59,21 +69,54 @@ export function createTodoStore(deps: TodoStoreDeps): TodoStore {
     },
   });
 
+  // No writer means sync is not running (nobody is subscribed); the next
+  // subscriber re-hydrates from IndexedDB, which already holds the result.
+  //
+  // `immediate`: sync commits normally queue behind in-flight persisting
+  // transactions, but these writes *are* the persisted result of one of
+  // them and must land before its mutationFn returns.
+  const publish = (
+    writes: readonly Parameters<SyncWriter["write"]>[0][],
+    immediate: boolean,
+  ): void => {
+    if (writer === null || writes.length === 0) return;
+    writer.begin(immediate ? { immediate: true } : undefined);
+    for (const message of writes) writer.write(message);
+    writer.commit();
+  };
+
   return {
     collection,
-    confirm: (todos) => {
-      // No writer means sync is not running (nobody is subscribed); the
-      // next subscriber re-hydrates from IndexedDB, which already holds
-      // these rows.
-      if (writer === null) return;
-      // `immediate`: sync commits normally queue behind in-flight
-      // persisting transactions, but this write *is* the persisted result
-      // of one of them and must land before its mutationFn returns.
-      writer.begin({ immediate: true });
-      for (const todo of todos) {
-        writer.write({ type: "update", value: todo });
+    confirm: (todos) =>
+      publish(
+        todos.map((todo) => ({ type: "update", value: todo })),
+        true,
+      ),
+    confirmDeleted: (ids) =>
+      publish(
+        ids.map((id) => ({ type: "delete", key: id })),
+        true,
+      ),
+    refresh: async (ids) => {
+      if (ids.length === 0) return;
+      const states = await deps.todoRepository.findStates(
+        ids.map((id) => TodoId.create(id)),
+      );
+      const live = new Map<string, TodoView>();
+      for (const state of states) {
+        if (TodoState.isLive(state)) live.set(state.id, toTodoView(state));
       }
-      writer.commit();
+      // Deleting an absent key is a no-op in the synced layer, so a
+      // tombstone and a row that never reached this tab are handled alike.
+      publish(
+        ids.map((id) => {
+          const view = live.get(id);
+          return view !== undefined
+            ? { type: "update", value: view }
+            : { type: "delete", key: id };
+        }),
+        false,
+      );
     },
   };
 }

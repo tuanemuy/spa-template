@@ -5,14 +5,16 @@ import {
 } from "@repo/core/application/errors";
 import type { Clock } from "@repo/core/application/ports/clock";
 import type { IdGenerator } from "@repo/core/application/ports/idGenerator";
+import type { TodoReader } from "@repo/core/application/ports/todoReader";
 import type {
   ExpectedVersion,
   Versioned,
 } from "@repo/core/domain/common/transactionalRepository";
 import { isRehydrationError } from "@repo/core/domain/error";
+import { TodoState } from "@repo/core/domain/todo/applyEvent";
 import { Todo } from "@repo/core/domain/todo/entity";
 import type { TodoRepository } from "@repo/core/domain/todo/ports/todoRepository";
-import type { TodoId } from "@repo/core/domain/todo/valueObject";
+import { TodoId } from "@repo/core/domain/todo/valueObject";
 import type { IDBPObjectStore } from "idb";
 import type { IndexedDbDatabase } from "./client";
 import { mapIdbError, parseRow } from "./helpers";
@@ -31,13 +33,17 @@ type TodoWriteStore = IDBPObjectStore<
   "readwrite"
 >;
 
-function toTodo(row: LiveTodoRow, idGenerator: IdGenerator): Todo {
-  if (!idGenerator.validate(row.id)) {
+function assertValidId(id: string, idGenerator: IdGenerator): void {
+  if (!idGenerator.validate(id)) {
     throw new SystemError(
       SystemErrorCode.DataIntegrityError,
-      `Stored todo has malformed id: ${row.id}`,
+      `Stored todo has malformed id: ${id}`,
     );
   }
+}
+
+function toTodo(row: LiveTodoRow, idGenerator: IdGenerator): Todo {
+  assertValidId(row.id, idGenerator);
   try {
     return Todo.reconstruct({
       id: row.id,
@@ -57,6 +63,12 @@ function toTodo(row: LiveTodoRow, idGenerator: IdGenerator): Todo {
     }
     throw error;
   }
+}
+
+function toState(row: TodoStateRow, idGenerator: IdGenerator): TodoState {
+  if (row.status !== "deleted") return toTodo(row, idGenerator);
+  assertValidId(row.id, idGenerator);
+  return TodoState.tombstone(TodoId.create(row.id), new Date(row.deletedAt));
 }
 
 function toRow(todo: Todo): LiveTodoRow {
@@ -174,18 +186,31 @@ export class IndexedDbTodoRepository implements TodoRepository {
 }
 
 /**
- * Read-only `findAll` outside any unit of work — the read model hydrates
- * from this. Opens its own `readonly` transaction so it never contends
- * with a writer's OCC read-compare-write.
+ * `TodoReader` outside any unit of work — the read model hydrates and
+ * re-reads from this. Each call opens its own `readonly` transaction so
+ * it never contends with a writer's OCC read-compare-write.
  */
 export function createTodoReader(
   db: IndexedDbDatabase,
   idGenerator: IdGenerator,
-): Pick<TodoRepository, "findAll"> {
+): TodoReader {
   return {
     findAll: () =>
       mapIdbError("Failed to list todos", async () =>
         liveTodos(await db.getAll("todos"), idGenerator),
       ),
+    findStates: (ids) =>
+      mapIdbError("Failed to read todos", async () => {
+        if (ids.length === 0) return [];
+        const tx = db.transaction("todos", "readonly");
+        const states: TodoState[] = [];
+        for (const id of ids) {
+          const raw = await tx.store.get(id);
+          if (raw === undefined) continue;
+          states.push(toState(parseTodoState(raw), idGenerator));
+        }
+        await tx.done;
+        return states;
+      }),
   };
 }

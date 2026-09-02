@@ -1,4 +1,3 @@
-import type { TodoRepository } from "@repo/core/domain/todo/ports/todoRepository";
 import type { UnitOfWorkProvider } from "../execution/unitOfWork";
 import type { Clock } from "../ports/clock";
 import type { IdempotencyStore } from "../ports/idempotencyStore";
@@ -6,6 +5,7 @@ import type { IdGenerator } from "../ports/idGenerator";
 import type { Logger } from "../ports/logger";
 import type { OutboxRepository } from "../ports/outboxRepository";
 import type { SyncMetaRepository } from "../ports/syncMetaRepository";
+import type { TodoReader } from "../ports/todoReader";
 
 /**
  * Cross-cutting deterministic deps shared by every container. Held as
@@ -58,12 +58,12 @@ export type WorkerContainer = RelayContainer &
  * container.
  *
  * `todoRepository` is the read-only handle the presentation read model
- * hydrates from (each call opens its own read transaction). Writes never
- * go through it; they stay inside `unitOfWorkProvider.run`.
+ * hydrates and re-reads from (each call opens its own read transaction).
+ * Writes never go through it; they stay inside `unitOfWorkProvider.run`.
  */
 export type BrowserContainer = RequestContainer &
   RelayContainer &
   Readonly<{
-    todoRepository: Pick<TodoRepository, "findAll">;
+    todoRepository: TodoReader;
     syncMetaRepository: SyncMetaRepository;
   }>;

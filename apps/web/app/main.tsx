@@ -10,9 +10,18 @@ async function main(): Promise<void> {
   const runtime = await bootstrapRuntime({
     onVersionChange: () => {
       window.alert(
-        "新しいバージョンが別のタブで開かれました。このタブを再読み込みしてください。",
+        "別のタブでデータベースが更新または削除されました。このタブを再読み込みしてください。",
       );
     },
+  });
+
+  // Leadership follows the visible tab; coming back online is a reason
+  // to retry the outbox right away instead of waiting for the poll.
+  document.addEventListener("visibilitychange", () => {
+    runtime.sync.onVisibilityChange();
+  });
+  window.addEventListener("online", () => {
+    runtime.sync.kick();
   });
 
   const rootElement = document.getElementById("root");

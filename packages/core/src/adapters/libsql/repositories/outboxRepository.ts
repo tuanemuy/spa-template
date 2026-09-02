@@ -6,18 +6,20 @@ import type {
   FinalizeOutboxArgs,
   OutboxEntry,
   OutboxRepository,
+  QuarantinedAggregate,
+  QuarantinedEntry,
+  UnprocessedCounts,
 } from "@repo/core/application/ports/outboxRepository";
 import type { DomainEvent } from "@repo/core/domain/common/event";
 import {
   and,
   asc,
+  count,
   eq,
   inArray,
   isNotNull,
   isNull,
   lt,
-  lte,
-  or,
   sql,
 } from "drizzle-orm";
 import type { Database } from "../client";
@@ -26,10 +28,19 @@ import { outboxEvents } from "../schema";
 import { withWriteLock } from "../writeLock";
 import { mapDbError } from "./helpers";
 
+const unprocessed = isNull(outboxEvents.processedAt);
+const quarantined = and(unprocessed, isNotNull(outboxEvents.failedAt));
+const insertionOrder = [asc(outboxEvents.createdAt), asc(outboxEvents.id)];
+const unclaimed = { claimedAt: null, claimedBy: null } as const;
+
 /**
  * libSQL `OutboxRepository`. UoW mode (`save`) requires a `PendingBatch`;
- * worker mode (`claimPending` / `finalize` / `pruneProcessed`) runs each
- * call as its own atomic statement or interactive transaction.
+ * relay mode (everything else) runs each call as its own statement or
+ * interactive transaction under the process-wide write lock.
+ *
+ * Insertion order is `(created_at, id)`: `created_at` comes from the
+ * application clock and `id` is a UUIDv7, so rows written by one unit of
+ * work sort in the order their events were collected.
  */
 export class LibsqlOutboxRepository implements OutboxRepository {
   constructor(
@@ -62,48 +73,71 @@ export class LibsqlOutboxRepository implements OutboxRepository {
     const { limit, now, workerId, leaseMs } = args;
     const claimCutoff = new Date(now.getTime() - leaseMs);
     return mapDbError("Failed to claim pending outbox events", async () => {
-      // Single-statement claim: inner SELECT picks eligible rows in
-      // approximate FIFO order, outer UPDATE stamps the claim and
-      // RETURNING returns them. libSQL serializes racing writers so two
-      // workers see disjoint sets without an outer eligibility recheck.
-      const eligibleIds = this.db
-        .select({ id: outboxEvents.id })
-        .from(outboxEvents)
-        .where(
-          and(
-            isNull(outboxEvents.processedAt),
-            isNull(outboxEvents.failedAt),
-            or(
-              isNull(outboxEvents.nextAttemptAt),
-              lte(outboxEvents.nextAttemptAt, now),
-            ),
-            or(
-              isNull(outboxEvents.claimedAt),
-              lte(outboxEvents.claimedAt, claimCutoff),
-            ),
-          ),
-        )
-        .orderBy(asc(outboxEvents.createdAt), asc(outboxEvents.id))
-        .limit(limit);
-
       const rows = await withWriteLock(this.db, () =>
-        this.db
-          .update(outboxEvents)
-          .set({ claimedAt: now, claimedBy: workerId })
-          .where(inArray(outboxEvents.id, eligibleIds))
-          .returning({
-            id: outboxEvents.id,
-            eventType: outboxEvents.eventType,
-            aggregateId: outboxEvents.aggregateId,
-            payload: outboxEvents.payload,
-            occurredAt: outboxEvents.occurredAt,
-            createdAt: outboxEvents.createdAt,
-            attempts: outboxEvents.attempts,
-          }),
+        this.db.transaction(async (tx) => {
+          // Aggregate eligibility is decided by the head row, which needs
+          // the whole unprocessed slice in order; the slice is small (the
+          // outbox is pruned continuously) and the transaction plus the
+          // write lock keep the select-then-update atomic.
+          const candidates = await tx
+            .select({
+              id: outboxEvents.id,
+              aggregateId: outboxEvents.aggregateId,
+              failedAt: outboxEvents.failedAt,
+              nextAttemptAt: outboxEvents.nextAttemptAt,
+              claimedAt: outboxEvents.claimedAt,
+            })
+            .from(outboxEvents)
+            .where(unprocessed)
+            .orderBy(...insertionOrder);
+
+          type Group = { eligible: boolean; ids: string[] };
+          const groups = new Map<string, Group>();
+          for (const row of candidates) {
+            let group = groups.get(row.aggregateId);
+            if (group === undefined) {
+              group = {
+                eligible:
+                  row.failedAt === null &&
+                  (row.nextAttemptAt === null || row.nextAttemptAt <= now) &&
+                  (row.claimedAt === null || row.claimedAt <= claimCutoff),
+                ids: [],
+              };
+              groups.set(row.aggregateId, group);
+            }
+            if (group.eligible) group.ids.push(row.id);
+          }
+
+          const claimedIds: string[] = [];
+          for (const group of groups.values()) {
+            if (!group.eligible) continue;
+            if (
+              claimedIds.length > 0 &&
+              claimedIds.length + group.ids.length > limit
+            ) {
+              break;
+            }
+            claimedIds.push(...group.ids);
+          }
+          if (claimedIds.length === 0) return [];
+
+          return tx
+            .update(outboxEvents)
+            .set({ claimedAt: now, claimedBy: workerId })
+            .where(inArray(outboxEvents.id, claimedIds))
+            .returning({
+              id: outboxEvents.id,
+              eventType: outboxEvents.eventType,
+              aggregateId: outboxEvents.aggregateId,
+              payload: outboxEvents.payload,
+              occurredAt: outboxEvents.occurredAt,
+              createdAt: outboxEvents.createdAt,
+              attempts: outboxEvents.attempts,
+            });
+        }),
       );
 
-      // RETURNING does not preserve ORDER BY; resort to approximate
-      // FIFO (consumers must be idempotent regardless).
+      // RETURNING does not preserve ORDER BY.
       const sorted = [...rows].sort((a, b) => {
         const byCreated = a.createdAt.getTime() - b.createdAt.getTime();
         if (byCreated !== 0) return byCreated;
@@ -129,8 +163,14 @@ export class LibsqlOutboxRepository implements OutboxRepository {
   }
 
   async finalize(args: FinalizeOutboxArgs): Promise<void> {
-    const { processed, failures, now } = args;
-    if (processed.length === 0 && failures.length === 0) return;
+    const { processed, failures, released, now } = args;
+    if (
+      processed.length === 0 &&
+      failures.length === 0 &&
+      released.length === 0
+    ) {
+      return;
+    }
     await mapDbError("Failed to finalize outbox events", async () => {
       // Interactive transaction so a crash mid-call cannot leave
       // failures recorded without their matching successes.
@@ -139,29 +179,54 @@ export class LibsqlOutboxRepository implements OutboxRepository {
           if (processed.length > 0) {
             await tx
               .update(outboxEvents)
-              .set({ processedAt: now, claimedAt: null, claimedBy: null })
-              .where(
-                and(
-                  inArray(outboxEvents.id, processed),
-                  isNull(outboxEvents.processedAt),
-                ),
-              );
+              .set({ processedAt: now, ...unclaimed })
+              .where(and(inArray(outboxEvents.id, processed), unprocessed));
+          }
+          if (released.length > 0) {
+            await tx
+              .update(outboxEvents)
+              .set(unclaimed)
+              .where(and(inArray(outboxEvents.id, released), unprocessed));
           }
           for (const failure of failures) {
-            await tx
+            const target = and(
+              eq(outboxEvents.id, failure.id),
+              unprocessed,
+              isNull(outboxEvents.failedAt),
+            );
+            if (failure.nextAttemptAt !== null) {
+              await tx
+                .update(outboxEvents)
+                .set({
+                  attempts: sql`${outboxEvents.attempts} + 1`,
+                  lastError: failure.error,
+                  nextAttemptAt: failure.nextAttemptAt,
+                  ...unclaimed,
+                })
+                .where(target);
+              continue;
+            }
+            const [failing] = await tx
               .update(outboxEvents)
               .set({
                 attempts: sql`${outboxEvents.attempts} + 1`,
                 lastError: failure.error,
-                nextAttemptAt: failure.nextAttemptAt,
-                failedAt: failure.nextAttemptAt === null ? now : null,
-                claimedAt: null,
-                claimedBy: null,
+                nextAttemptAt: null,
+                failedAt: now,
+                ...unclaimed,
               })
+              .where(target)
+              .returning({ aggregateId: outboxEvents.aggregateId });
+            if (failing === undefined) continue;
+            // Cascade to the aggregate's other unprocessed rows so a later
+            // requeue replays them in order.
+            await tx
+              .update(outboxEvents)
+              .set({ nextAttemptAt: null, failedAt: now, ...unclaimed })
               .where(
                 and(
-                  eq(outboxEvents.id, failure.id),
-                  isNull(outboxEvents.processedAt),
+                  eq(outboxEvents.aggregateId, failing.aggregateId),
+                  unprocessed,
                   isNull(outboxEvents.failedAt),
                 ),
               );
@@ -185,6 +250,85 @@ export class LibsqlOutboxRepository implements OutboxRepository {
           .returning({ id: outboxEvents.id }),
       );
       return { deleted: rows.length };
+    });
+  }
+
+  async listQuarantined(): Promise<readonly QuarantinedAggregate[]> {
+    return mapDbError("Failed to list quarantined outbox events", async () => {
+      const rows = await this.db
+        .select({
+          id: outboxEvents.id,
+          eventType: outboxEvents.eventType,
+          aggregateId: outboxEvents.aggregateId,
+          occurredAt: outboxEvents.occurredAt,
+          attempts: outboxEvents.attempts,
+          lastError: outboxEvents.lastError,
+          failedAt: outboxEvents.failedAt,
+        })
+        .from(outboxEvents)
+        .where(quarantined)
+        .orderBy(...insertionOrder);
+
+      const groups = new Map<string, QuarantinedEntry[]>();
+      for (const row of rows) {
+        if (row.failedAt === null) continue;
+        const entries = groups.get(row.aggregateId) ?? [];
+        entries.push({
+          id: row.id,
+          type: row.eventType,
+          occurredAt: row.occurredAt,
+          attempts: row.attempts,
+          lastError: row.lastError,
+          failedAt: row.failedAt,
+        });
+        groups.set(row.aggregateId, entries);
+      }
+      return [...groups.entries()].map(([aggregateId, entries]) => ({
+        aggregateId,
+        entries,
+      }));
+    });
+  }
+
+  async requeueQuarantined(aggregateId: string): Promise<void> {
+    await mapDbError("Failed to requeue quarantined events", async () => {
+      await withWriteLock(this.db, () =>
+        this.db
+          .update(outboxEvents)
+          .set({
+            attempts: 0,
+            lastError: null,
+            nextAttemptAt: null,
+            failedAt: null,
+            ...unclaimed,
+          })
+          .where(and(eq(outboxEvents.aggregateId, aggregateId), quarantined)),
+      );
+    });
+  }
+
+  async discardQuarantined(aggregateId: string): Promise<void> {
+    await mapDbError("Failed to discard quarantined events", async () => {
+      await withWriteLock(this.db, () =>
+        this.db
+          .delete(outboxEvents)
+          .where(and(eq(outboxEvents.aggregateId, aggregateId), quarantined)),
+      );
+    });
+  }
+
+  async countUnprocessed(): Promise<UnprocessedCounts> {
+    return mapDbError("Failed to count unprocessed outbox events", async () => {
+      const [row] = await this.db
+        .select({
+          pending: count(
+            sql`CASE WHEN ${outboxEvents.failedAt} IS NULL THEN 1 END`,
+          ),
+          quarantined: count(outboxEvents.failedAt),
+        })
+        .from(outboxEvents)
+        .where(unprocessed);
+      return { pending: row?.pending ?? 0, quarantined: row?.quarantined ?? 0 };
     });
   }
 }

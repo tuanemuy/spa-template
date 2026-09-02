@@ -41,6 +41,10 @@ function makeStubOutboxRepository({
       pruneSpy?.(olderThan);
       return { deleted };
     }),
+    listQuarantined: vi.fn(async () => []),
+    requeueQuarantined: vi.fn(async () => {}),
+    discardQuarantined: vi.fn(async () => {}),
+    countUnprocessed: vi.fn(async () => ({ pending: 0, quarantined: 0 })),
   };
 }
 

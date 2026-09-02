@@ -5,6 +5,8 @@ import { z } from "zod";
 // value objects when the usecase runs.
 export const TODO_TITLE_MAX_LENGTH = 140;
 
-export const createTodoSchema = z.object({
-  title: z.string().trim().min(1).max(TODO_TITLE_MAX_LENGTH),
-});
+const title = z.string().trim().min(1).max(TODO_TITLE_MAX_LENGTH);
+
+export const createTodoSchema = z.object({ title });
+
+export const renameTodoSchema = z.object({ title });

@@ -1,3 +1,4 @@
+import { describeOutboxRepositoryContract } from "@repo/core/application/ports/__tests__/outboxRepository.contract";
 import {
   type DomainEvent,
   type EventDraft,
@@ -6,7 +7,7 @@ import {
 import { TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { eq } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PendingBatch } from "../pendingBatch";
 import { LibsqlOutboxRepository } from "../repositories/outboxRepository";
 import * as schema from "../schema";
@@ -178,6 +179,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [a.id],
       failures: [],
+      released: [],
       now: processedAt,
     });
 
@@ -205,6 +207,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [],
       failures: [{ id: a.id, error: "transient", nextAttemptAt: retryAt }],
+      released: [],
       now: new Date(20_000),
     });
 
@@ -227,6 +230,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [],
       failures: [{ id: a.id, error: "poison", nextAttemptAt: null }],
+      released: [],
       now: failedAt,
     });
 
@@ -246,6 +250,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [],
       failures: [{ id: a.id, error: "poison", nextAttemptAt: null }],
+      released: [],
       now: new Date(),
     });
 
@@ -278,6 +283,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [a.id],
       failures: [{ id: b.id, error: "transient", nextAttemptAt: retryAt }],
+      released: [],
       now: finalizeAt,
     });
 
@@ -302,6 +308,7 @@ describe("LibsqlOutboxRepository.finalize (integration)", () => {
     await container.outboxRepository.finalize({
       processed: [],
       failures: [],
+      released: [],
       now: new Date(20_000),
     });
 
@@ -345,4 +352,20 @@ describe("LibsqlOutboxRepository.pruneProcessed (integration)", () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.id).toBe(fresh.id);
   });
+});
+
+describeOutboxRepositoryContract("libSQL", () => {
+  let container: TestContainer | null = null;
+  beforeEach(async () => {
+    container = await createTestContainer();
+  });
+  afterEach(() => {
+    container?.close();
+    container = null;
+  });
+  return () => {
+    if (container === null)
+      throw new Error("container accessed outside a test");
+    return container;
+  };
 });

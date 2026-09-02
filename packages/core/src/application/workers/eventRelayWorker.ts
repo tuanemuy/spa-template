@@ -8,37 +8,65 @@ import type { RelayContainer } from "../di/types";
 import type { OutboxEntry, OutboxFailure } from "../ports/outboxRepository";
 import { todoEventDecoders } from "../todo/eventDecoders";
 
-// Delivery is at-least-once with NO ordering guarantee. Per-row failures
-// bump `attempts` and schedule a backed-off retry; once a row exceeds
-// `maxAttempts` it is quarantined (`failed_at` set) so a poison row stops
-// blocking the hot path. Quarantined rows stay in the table for operator
-// inspection — re-kick them by clearing `failed_at` / `next_attempt_at`.
-// Consumers must be idempotent keyed on `event.id`.
-//
-// The dispatcher receives the full decoded batch of a single relay tick
-// and returns a per-event outcome. The batched contract lets a Cloudflare
-// Queue producer collapse N `send()` subrequests into a single
-// `sendBatch()` call (subrequest-budget friendly), while finer-grained
-// dispatchers (HTTP webhook fan-out, in-process subscribers) can still
-// report per-event failures so a single bad row does not poison the rest
-// of the batch. All-or-nothing dispatchers report the same failure for
-// every event when the underlying call rejects.
-//
-// Outcomes may be returned in any order; rows are matched by event id.
-// A row whose id is missing from the returned outcomes is treated as a
-// failure for safety, so claimed rows always reach a terminal disposition
-// within the tick.
-export type EventDispatchOutcome =
+/**
+ * Per-event result of one dispatch attempt.
+ *
+ * - `success` — the other side accepted the event; the row is processed.
+ * - `failure` — the other side refused it for now (a transient error, or
+ *   the event's aggregate is not there yet). `attempts` is bumped and a
+ *   backed-off retry is scheduled; past `maxAttempts` the aggregate is
+ *   quarantined.
+ * - `unreachable` — the request never reached the other side. The claim
+ *   is released and nothing else changes, so the next tick retries
+ *   immediately and being offline never eats into the retry budget.
+ * - `permanent` — the other side rejected the event for good (a domain
+ *   invariant, a shape the server refuses). The aggregate is quarantined
+ *   regardless of `attempts`; `detail` carries whatever the dispatcher
+ *   learned (for the sync relay, the server's current snapshot) to
+ *   `onFinalized`.
+ *
+ * Outcomes may be returned in any order; rows are matched by event id. A
+ * row whose id is missing from the outcomes is treated as a `failure` so
+ * every claimed row reaches a terminal disposition within the tick.
+ */
+export type EventDispatchOutcome<TDetail = unknown> =
   | { readonly kind: "success"; readonly id: EventId }
   | {
       readonly kind: "failure";
       readonly id: EventId;
       readonly error: unknown;
+    }
+  | { readonly kind: "unreachable"; readonly id: EventId }
+  | {
+      readonly kind: "permanent";
+      readonly id: EventId;
+      readonly error: unknown;
+      readonly detail: TDetail;
     };
 
-export type EventDispatcher = (
+// The dispatcher receives the full decoded batch of a single relay tick.
+// A batched contract lets the sync relay push one aggregate's events in a
+// single request while still reporting per-event outcomes, so one bad row
+// does not poison the rest of the batch. Dispatchers that fail as a whole
+// report the same outcome for every event.
+export type EventDispatcher<TDetail = unknown> = (
   events: readonly DomainEvent[],
-) => Promise<readonly EventDispatchOutcome[]>;
+) => Promise<readonly EventDispatchOutcome<TDetail>[]>;
+
+export type PermanentFailure<TDetail> = Readonly<{
+  id: EventId;
+  type: string;
+  aggregateId: string;
+  detail: TDetail;
+}>;
+
+/** What one finalized batch did to the outbox, by event id. */
+export type FinalizedBatch<TDetail> = Readonly<{
+  processed: readonly EventId[];
+  failed: readonly EventId[];
+  released: readonly EventId[];
+  permanent: readonly PermanentFailure<TDetail>[];
+}>;
 
 type AllDomainEvents = TodoEvent;
 
@@ -58,7 +86,7 @@ export const defaultEventDecoderRegistry = {
   ...todoEventDecoders,
 } satisfies DefaultEventDecoderRegistry;
 
-export type ProcessOutboxEventsOptions = {
+export type ProcessOutboxEventsOptions<TDetail = unknown> = {
   batchSize?: number;
   decoderRegistry?: EventDecoderRegistry;
   maxAttempts?: number;
@@ -67,9 +95,9 @@ export type ProcessOutboxEventsOptions = {
   // the next-attempt timestamp finite.
   backoffMs?: (attempts: number) => number;
   // Identifies this worker on the rows it claims (diagnostics only).
-  // Defaults to a stable id minted once per isolate, so a worker that
-  // crashes mid-batch and restarts on the same isolate sees its own
-  // prior claim in `claimed_by` rather than an unrelated UUID.
+  // Defaults to a stable id minted once per process, so a worker that
+  // crashes mid-batch and restarts in the same process sees its own
+  // prior claim in `claimedBy` rather than an unrelated UUID.
   workerId?: string;
   // How long a claimed row stays exclusive to this worker before another
   // worker is allowed to re-claim it (covers a crashed worker without an
@@ -80,26 +108,25 @@ export type ProcessOutboxEventsOptions = {
   // The loop terminates as soon as a batch yields zero successful
   // dispatches (no more ready rows, or every claimed row failed) or
   // this cap is reached. Set to 1 to preserve single-batch semantics.
-  // The cap exists so a Service-Binding-triggered run cannot exceed
-  // Workers CPU budgets when the outbox has a large backlog — the
-  // safety-net cron picks up the rest on the next tick.
   maxIterations?: number;
+  // Called once per batch after `finalize` committed. This is where the
+  // sync relay applies the server snapshots that came back with
+  // `permanent` rejections. A throwing hook is logged, not propagated —
+  // the outbox is already in its final state for the batch.
+  onFinalized?: (batch: FinalizedBatch<TDetail>) => void | Promise<void>;
 };
 
 // Stable diagnostic id for the relay worker. Evaluated once at module
-// load (i.e. per isolate), so successive ticks on the same isolate
-// share the same `claimed_by` value. UUIDv4 is sufficient — this id is
-// never used as a domain key, only for log correlation and lease
-// attribution.
+// load (i.e. per process), so successive ticks in the same process share
+// the same `claimedBy` value. UUIDv4 is sufficient — this id is never
+// used as a domain key, only for log correlation and lease attribution.
 const RELAY_WORKER_ID = crypto.randomUUID();
 
 export const DEFAULT_BATCH_SIZE = 100;
-// Quarantine after 2 publish attempts. The consumer-side queue then
-// owns redelivery (`max_retries` in wrangler.toml [env.consumer]), so
-// the total user-visible retry count is the product of the two — keep
-// this low to avoid the multiplication producing surprising attempt
-// counts.
-export const DEFAULT_MAX_ATTEMPTS = 2;
+// `failure` outcomes are transient by definition (the other side said
+// "not now"), so give them a few backed-off rounds before quarantining
+// the aggregate and asking the user what to do.
+export const DEFAULT_MAX_ATTEMPTS = 5;
 export const DEFAULT_LEASE_MS = 5 * 60 * 1000; // 5 min
 export const DEFAULT_MAX_ITERATIONS = 10;
 const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1h ceiling
@@ -117,9 +144,6 @@ const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1h ceiling
 //   6        | 16m
 //   7        | 32m
 //   8+       | 1h (capped)
-//
-// With `DEFAULT_MAX_ATTEMPTS = 2`, only `attempts=1` actually fires;
-// the table matters when callers raise `maxAttempts`.
 const defaultBackoffMs = (attempts: number): number =>
   Math.min(2 ** Math.max(attempts - 1, 0) * 30_000, MAX_BACKOFF_MS);
 
@@ -144,7 +168,7 @@ function decodeEntry(
   });
 }
 
-// Cap the persisted `last_error` payload. Diagnostic-only column; the
+// Cap the persisted `lastError` payload. Diagnostic-only column; the
 // head is by far the most useful part, and an unbounded driver-thrown
 // message (e.g. a SQL statement echoed back verbatim) would otherwise
 // bloat the row indefinitely across retries.
@@ -161,10 +185,10 @@ function describeError(error: unknown): string {
   );
 }
 
-export async function processOutboxEvents(
+export async function processOutboxEvents<TDetail = unknown>(
   container: RelayContainer,
-  dispatch: EventDispatcher,
-  options: ProcessOutboxEventsOptions = {},
+  dispatch: EventDispatcher<TDetail>,
+  options: ProcessOutboxEventsOptions<TDetail> = {},
 ): Promise<{ processed: number }> {
   const maxIterations = options.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let total = 0;
@@ -175,18 +199,18 @@ export async function processOutboxEvents(
       options,
     );
     total += processed;
-    // Stop on an empty success count: either the outbox is drained,
-    // or every claimed row failed (in which case retrying immediately
-    // would just re-claim the same rows). Backoff + cron handle that.
+    // Stop on an empty success count: either the outbox is drained, the
+    // other side is unreachable, or every claimed row failed (in which
+    // case retrying immediately would just re-claim the same rows).
     if (processed === 0) break;
   }
   return { processed: total };
 }
 
-async function processOutboxBatch(
+async function processOutboxBatch<TDetail>(
   container: RelayContainer,
-  dispatch: EventDispatcher,
-  options: ProcessOutboxEventsOptions,
+  dispatch: EventDispatcher<TDetail>,
+  options: ProcessOutboxEventsOptions<TDetail>,
 ): Promise<{ processed: number }> {
   const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
   const registry = options.decoderRegistry ?? defaultEventDecoderRegistry;
@@ -206,6 +230,9 @@ async function processOutboxBatch(
   if (entries.length === 0) return { processed: 0 };
 
   const failures: OutboxFailure[] = [];
+  const failed: EventId[] = [];
+  const released: EventId[] = [];
+  const permanent: PermanentFailure<TDetail>[] = [];
 
   const planFailure = (entry: OutboxEntry, error: unknown): OutboxFailure => {
     const nextAttempts = entry.attempts + 1;
@@ -216,6 +243,7 @@ async function processOutboxBatch(
         {
           eventId: entry.id,
           eventType: entry.type,
+          aggregateId: entry.aggregateId,
           attempts: nextAttempts,
           cause: error,
         },
@@ -228,6 +256,11 @@ async function processOutboxBatch(
       error: message,
       nextAttemptAt: new Date(now.getTime() + delay),
     };
+  };
+
+  const recordFailure = (entry: OutboxEntry, error: unknown): void => {
+    failures.push(planFailure(entry, error));
+    failed.push(EventId.create(entry.id));
   };
 
   type DecodedRow = {
@@ -246,7 +279,7 @@ async function processOutboxBatch(
         `[outbox] decode failed for event ${entry.id} (${entry.type})`,
         { eventId: entry.id, eventType: entry.type, cause: error },
       );
-      failures.push(planFailure(entry, error));
+      recordFailure(entry, error);
     }
   }
 
@@ -254,7 +287,7 @@ async function processOutboxBatch(
   if (decoded.length > 0) {
     const events = decoded.map((row) => row.event);
     const rowsById = new Map(decoded.map((row) => [row.id, row] as const));
-    let outcomes: readonly EventDispatchOutcome[];
+    let outcomes: readonly EventDispatchOutcome<TDetail>[];
     try {
       outcomes = await dispatch(events);
     } catch (error) {
@@ -273,19 +306,47 @@ async function processOutboxBatch(
       const row = rowsById.get(outcome.id);
       if (!row) continue;
       seen.add(outcome.id);
-      if (outcome.kind === "success") {
-        dispatchedIds.push(outcome.id);
-        continue;
+      switch (outcome.kind) {
+        case "success":
+          dispatchedIds.push(outcome.id);
+          break;
+        case "unreachable":
+          released.push(outcome.id);
+          break;
+        case "failure":
+          logger.error(
+            `[outbox] dispatch failed for event ${row.event.id} (${row.event.type})`,
+            {
+              eventId: row.event.id,
+              eventType: row.event.type,
+              cause: outcome.error,
+            },
+          );
+          recordFailure(row.entry, outcome.error);
+          break;
+        case "permanent":
+          logger.error(
+            `[outbox] event ${row.event.id} (${row.event.type}) rejected permanently, quarantining aggregate ${row.entry.aggregateId}`,
+            {
+              eventId: row.event.id,
+              eventType: row.event.type,
+              aggregateId: row.entry.aggregateId,
+              cause: outcome.error,
+            },
+          );
+          failures.push({
+            id: row.entry.id,
+            error: describeError(outcome.error),
+            nextAttemptAt: null,
+          });
+          permanent.push({
+            id: row.id,
+            type: row.entry.type,
+            aggregateId: row.entry.aggregateId,
+            detail: outcome.detail,
+          });
+          break;
       }
-      logger.error(
-        `[outbox] dispatch failed for event ${row.event.id} (${row.event.type})`,
-        {
-          eventId: row.event.id,
-          eventType: row.event.type,
-          cause: outcome.error,
-        },
-      );
-      failures.push(planFailure(row.entry, outcome.error));
     }
 
     for (const row of decoded) {
@@ -297,14 +358,36 @@ async function processOutboxBatch(
         `[outbox] dispatcher returned no outcome for event ${row.event.id} (${row.event.type})`,
         { eventId: row.event.id, eventType: row.event.type },
       );
-      failures.push(planFailure(row.entry, error));
+      recordFailure(row.entry, error);
+    }
+
+    if (released.length > 0) {
+      logger.info(
+        `[outbox] sync endpoint unreachable, released ${released.length} claim(s)`,
+        { released: released.length },
+      );
     }
   }
 
   await outboxRepository.finalize({
     processed: dispatchedIds,
     failures,
+    released,
     now,
   });
+
+  if (options.onFinalized !== undefined) {
+    try {
+      await options.onFinalized({
+        processed: dispatchedIds,
+        failed,
+        released,
+        permanent,
+      });
+    } catch (cause) {
+      logger.error("[outbox] onFinalized hook threw", { cause });
+    }
+  }
+
   return { processed: dispatchedIds.length };
 }

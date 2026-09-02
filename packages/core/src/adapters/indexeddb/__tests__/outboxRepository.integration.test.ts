@@ -1,3 +1,4 @@
+import { describeOutboxRepositoryContract } from "@repo/core/application/ports/__tests__/outboxRepository.contract";
 import { createTodo } from "@repo/core/application/todo/createTodo";
 import { processOutboxEvents } from "@repo/core/application/workers/eventRelayWorker";
 import { type DomainEvent, EventId } from "@repo/core/domain/common/event";
@@ -83,6 +84,7 @@ describe("IndexedDbOutboxRepository", () => {
         { id: retry, error: "transient", nextAttemptAt: at(60_000) },
         { id: dead, error: "poison", nextAttemptAt: null },
       ],
+      released: [],
       now: at(1),
     });
 
@@ -126,11 +128,13 @@ describe("IndexedDbOutboxRepository", () => {
     await container.outboxRepository.finalize({
       processed: [oldOne],
       failures: [],
+      released: [],
       now: at(0),
     });
     await container.outboxRepository.finalize({
       processed: [newOne],
       failures: [],
+      released: [],
       now: at(10_000),
     });
 
@@ -158,4 +162,9 @@ describe("IndexedDbOutboxRepository", () => {
     const rows = await readOutboxRows(db);
     expect(rows.every((row) => row.processedAt !== null)).toBe(true);
   });
+});
+
+describeOutboxRepositoryContract("IndexedDB", () => {
+  const get = setupTestContainer();
+  return () => get().container;
 });

@@ -1,4 +1,4 @@
-import { type IDBPDatabase, openDB } from "idb";
+import { deleteDB, type IDBPDatabase, openDB } from "idb";
 import { type AppDbSchema, DATABASE_VERSION, databaseName } from "./schema";
 
 export type IndexedDbDatabase = IDBPDatabase<AppDbSchema>;
@@ -7,8 +7,9 @@ export type OpenIndexedDbOptions = Readonly<{
   workspaceId: string;
   /**
    * Called after this connection has been closed because another tab
-   * opened the database at a newer version. The caller should prompt for
-   * a reload — every later operation on the closed connection fails.
+   * opened the database at a newer version — or deleted it on logout.
+   * The caller should prompt for a reload; every later operation on the
+   * closed connection fails.
    */
   onVersionChange?: () => void;
 }>;
@@ -42,7 +43,8 @@ export async function openIndexedDb(
         }
       },
       // Holding the connection open would block the other tab's upgrade
-      // forever; yield immediately and let the app ask for a reload.
+      // (or the logout's delete) forever; yield immediately and let the
+      // app ask for a reload.
       blocking() {
         handle?.close();
         options.onVersionChange?.();
@@ -51,4 +53,14 @@ export async function openIndexedDb(
   );
   handle = db;
   return db;
+}
+
+/**
+ * Deletes the workspace database. Other tabs holding it open receive a
+ * `versionchange` and close through their `blocking` hook, so the delete
+ * completes once they have yielded. Callers must have checked that the
+ * outbox has drained — the rows go with the database.
+ */
+export function deleteIndexedDb(workspaceId: string): Promise<void> {
+  return deleteDB(databaseName(workspaceId));
 }

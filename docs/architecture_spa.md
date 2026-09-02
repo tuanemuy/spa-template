@@ -255,7 +255,7 @@ Cloudflare / Durable Objects / AWS / GCP のランタイムと `infra/` を削�
 - libSQL の `todos` から `(created_at, id)` の index を落とした（migration `0001`）。並びは `id` の降順のみ。
 - 起動時の `navigator.storage.persist()` は `apps/web/app/store/runtime.ts` が要求する。core の `adapters/indexeddb/` は `indexedDB` 以外の DOM API に触れない。
 
-### Phase 3: 全ミューテーションと outbox
+### Phase 3: 全ミューテーションと outbox（完了）
 
 add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`EventDispatchOutcome` の 4 値化、`onFinalized`、`LeaderLock` / `TabChannel`、quarantine の UI、pending 条件付きのログアウトを実装する。`SyncGateway` は常に `unreachable` を返す null adapter で動かし、2 タブ間で mutation が伝播することを確認する。relay runner は port の fake で Node でテストする。
 
@@ -265,6 +265,23 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - 1 行の quarantine が同一 aggregate の後続行に及ぶこと
 - `requeueQuarantined` 後に挿入順で再送されること
 - `unreachable` が `attempts` を増やさないこと
+
+実装時の補足:
+
+- `EventDispatchOutcome` は `success | failure | unreachable | permanent` の 4 値。`permanent` は `detail`（型引数。sync relay では `SyncChange | null`）を運び、`processOutboxEvents` は `finalize` の後に `onFinalized({ processed, failed, released, permanent })` を呼ぶ。`OutboxRepository.finalize` は `released` を受け取り、claim だけを解放する。
+- `OutboxRepository` に `listQuarantined` / `requeueQuarantined` / `discardQuarantined` / `countUnprocessed` を足した。aggregate 単位の claim と quarantine のカスケードは port 契約であり、`application/ports/__tests__/outboxRepository.contract.ts` の共通スイートを IDB / libSQL 両 adapter の integration test から実行する。libSQL 側も同じ契約で実装した（Phase 4 の同期サーバーが同じ port を使う）。
+- `claimPending` の `limit` は aggregate 単位で解釈する。先頭の aggregate は `limit` を超えても全行を取り、次の aggregate を足すと `limit` を超える場合はそこで止める。
+- `DEFAULT_MAX_ATTEMPTS` を 2 から 5 に上げた。`failure` は「今は受け取れない」の意味なので、数回の backoff を経てから quarantine する。
+- `SyncGateway` port（`push` のみ）、`SyncChange`、`SYNC_PROTOCOL_VERSION`、`UnreachableSyncGateway` を `application/sync/gateway.ts` に、`push` の結果を `EventDispatchOutcome` へ写す `createRelayDispatcher` を `application/sync/relayDispatcher.ts` に置いた。ADR では Phase 4 の項目だが、null adapter を relay に繋ぐのに必要なため前倒しした。`pull` / `subscribe` は Phase 4 で足す。
+- `BrowserContainer.todoRepository` の型は `TodoReader`（`application/ports/todoReader.ts`、`findAll` + `findStates`）。`findStates` は tombstone も返す。`changed` を受けたタブが「削除された」と「この行を知らない」を区別するために必要で、OCC トークンを伴う `TodoRepository.findById` とは別の port にした。フィールド名は ADR のまま `todoRepository`。
+- `apps/web/app/sync/` に `ports.ts`（`TabChannel` / `LeaderLock` / `TabMessage` の zod schema）、`broadcastTabChannel.ts`、`webLocksLeaderLock.ts`（Web Locks 非対応環境では常にリーダー）、`relayRunner.ts`、`statusStore.ts` / `useSyncStatus.ts` を置いた。runner は DOM 非依存で、visibility は関数として注入し、`main.tsx` が `visibilitychange` と `online` を配線する。
+- 同期状態は `SyncStatusStore`（`useSyncExternalStore` 互換）に載せる。リーダーは tick ごとに IDB から `countUnprocessed` / `listQuarantined` を読んで store と channel に流す。`status` メッセージには件数だけを載せ、フォロワーは受信時に自分の接続で `listQuarantined` を読み直す。初期 state は `offline` で、最初の push が成功するまで変わらない。
+- `unauthorized` / `outdated` を受けたリーダーはロックを解放し、再取得しない。次にロックを取ったタブも最初の push で同じ結果を受けて止まる。
+- `requeueQuarantined` / `discardQuarantined` はどのタブからでも実行でき、実行後に `kick` してリーダーから status を再送させる。
+- `AppRuntime.logout()` は `countUnprocessed` の pending + quarantined が 0 でなければ `unsynced` を返して何もしない。`discardUnsynced: true` で `BrowserRuntime.destroy()`（接続を閉じて `deleteIndexedDb`）を実行する。他タブの接続は `versionchange` を受けて `blocking` で閉じ、再読み込みを促す。
+- delete は `TodoBoard` が所有する（optimistic 削除で行が unmount されるため、行にエラー UI を置けない）。rename は `TodoItem` のインライン編集で、行が所有する。
+- 2 タブ間の伝播は `apps/web/app/store/__tests__/tabPropagation.test.ts` で固定した。`bootstrapRuntime` を 2 つ起こし、fake の bus / lock で繋いで add / rename / toggle / delete と quarantine の requeue / discard、ログアウトの拒否を確認する。relay runner 単体は `apps/web/app/sync/__tests__/relayRunner.test.ts`。
+- 同期済み tombstone の prune は `syncSeq` を持たないため Phase 4 に送った。
 
 ### Phase 4: 同期サーバー
 

@@ -6,9 +6,12 @@ import type {
   FinalizeOutboxArgs,
   OutboxEntry,
   OutboxRepository,
+  QuarantinedAggregate,
+  QuarantinedEntry,
+  UnprocessedCounts,
 } from "@repo/core/application/ports/outboxRepository";
 import type { DomainEvent } from "@repo/core/domain/common/event";
-import type { IDBPObjectStore } from "idb";
+import type { IDBPObjectStore, IDBPTransaction } from "idb";
 import type { IndexedDbDatabase } from "./client";
 import { mapIdbError, parseRow } from "./helpers";
 import {
@@ -38,16 +41,27 @@ function isClaimable(row: OutboxRow, claimCutoff: number): boolean {
   return row.claimedAt === null || row.claimedAt <= claimCutoff;
 }
 
+function isUnprocessed(row: OutboxRow): boolean {
+  return row.processedAt === null;
+}
+
+function isQuarantined(row: OutboxRow): boolean {
+  return row.processedAt === null && row.failedAt !== null;
+}
+
+const unclaimed = { claimedAt: null, claimedBy: null } as const;
+
 /**
  * IndexedDB `OutboxRepository`. UoW mode (`save`) writes through the
- * unit of work's transaction store; relay mode (`claimPending` /
- * `finalize` / `pruneProcessed`) opens its own `readwrite` transaction
- * per call.
+ * unit of work's transaction store; relay mode (everything else) opens
+ * its own `readwrite` transaction per call.
  *
  * Rows are keyed by an auto-incremented `seq`, so a cursor walk over the
- * store is exactly insertion order — the ordering guarantee the sync
- * relay relies on to push one aggregate's events in the order the user
- * made them.
+ * store is exactly insertion order — the ordering the aggregate-level
+ * scheduling in the port contract is defined against. Every relay-side
+ * method is a single cursor walk (or an index lookup) inside one
+ * transaction; the outbox is pruned continuously, so the walks stay
+ * short.
  */
 export class IndexedDbOutboxRepository implements OutboxRepository {
   constructor(
@@ -94,25 +108,40 @@ export class IndexedDbOutboxRepository implements OutboxRepository {
     const claimCutoff = now - leaseMs;
     return mapIdbError("Failed to claim pending outbox events", async () => {
       const tx = this.db.transaction("outbox", "readwrite");
-      const claimed: OutboxRow[] = [];
-      let cursor = await tx.store.openCursor();
-      while (cursor !== null && claimed.length < limit) {
-        const row = parseOutboxRow(cursor.value);
-        if (
-          row.processedAt === null &&
-          row.failedAt === null &&
-          isDue(row, now) &&
-          isClaimable(row, claimCutoff)
-        ) {
-          const next: OutboxRow = {
-            ...row,
-            claimedAt: now,
-            claimedBy: workerId,
+
+      // One walk groups unprocessed rows by aggregate in head order; the
+      // head row alone decides whether the aggregate is eligible, so a
+      // backing-off or quarantined head holds back everything behind it.
+      type Group = { eligible: boolean; rows: OutboxRow[] };
+      const groups = new Map<string, Group>();
+      await walk(tx, (row) => {
+        if (!isUnprocessed(row)) return;
+        let group = groups.get(row.aggregateId);
+        if (group === undefined) {
+          group = {
+            eligible:
+              row.failedAt === null &&
+              isDue(row, now) &&
+              isClaimable(row, claimCutoff),
+            rows: [],
           };
-          await cursor.update(next);
-          claimed.push(next);
+          groups.set(row.aggregateId, group);
         }
-        cursor = await cursor.continue();
+        if (group.eligible) group.rows.push(row);
+      });
+
+      const claimed: OutboxRow[] = [];
+      for (const group of groups.values()) {
+        if (!group.eligible) continue;
+        if (claimed.length > 0 && claimed.length + group.rows.length > limit) {
+          break;
+        }
+        for (const row of group.rows) {
+          claimed.push({ ...row, claimedAt: now, claimedBy: workerId });
+        }
+      }
+      for (const row of claimed) {
+        await tx.store.put(row);
       }
       await tx.done;
 
@@ -136,26 +165,34 @@ export class IndexedDbOutboxRepository implements OutboxRepository {
   }
 
   finalize(args: FinalizeOutboxArgs): Promise<void> {
-    const { processed, failures } = args;
+    const { processed, failures, released } = args;
     const now = args.now.getTime();
-    if (processed.length === 0 && failures.length === 0) {
+    if (
+      processed.length === 0 &&
+      failures.length === 0 &&
+      released.length === 0
+    ) {
       return Promise.resolve();
     }
     return mapIdbError("Failed to finalize outbox events", async () => {
       const tx = this.db.transaction("outbox", "readwrite");
       const byEventId = tx.store.index("byEventId");
+      const byAggregateId = tx.store.index("byAggregateId");
 
       for (const id of processed) {
         const raw = await byEventId.get(id);
         if (raw === undefined) continue;
         const row = parseOutboxRow(raw);
         if (row.processedAt !== null) continue;
-        await tx.store.put({
-          ...row,
-          processedAt: now,
-          claimedAt: null,
-          claimedBy: null,
-        });
+        await tx.store.put({ ...row, processedAt: now, ...unclaimed });
+      }
+
+      for (const id of released) {
+        const raw = await byEventId.get(id);
+        if (raw === undefined) continue;
+        const row = parseOutboxRow(raw);
+        if (!isUnprocessed(row)) continue;
+        await tx.store.put({ ...row, ...unclaimed });
       }
 
       for (const failure of failures) {
@@ -163,19 +200,36 @@ export class IndexedDbOutboxRepository implements OutboxRepository {
         if (raw === undefined) continue;
         const row = parseOutboxRow(raw);
         if (row.processedAt !== null || row.failedAt !== null) continue;
-        const nextAttemptAt =
-          failure.nextAttemptAt === null
-            ? null
-            : failure.nextAttemptAt.getTime();
-        await tx.store.put({
-          ...row,
-          attempts: row.attempts + 1,
-          lastError: failure.error,
-          nextAttemptAt,
-          failedAt: nextAttemptAt === null ? now : null,
-          claimedAt: null,
-          claimedBy: null,
-        });
+
+        if (failure.nextAttemptAt !== null) {
+          await tx.store.put({
+            ...row,
+            attempts: row.attempts + 1,
+            lastError: failure.error,
+            nextAttemptAt: failure.nextAttemptAt.getTime(),
+            ...unclaimed,
+          });
+          continue;
+        }
+
+        // Quarantine cascades to the aggregate so that a later requeue
+        // replays its events in the original order.
+        const siblings = await byAggregateId.getAll(row.aggregateId);
+        for (const rawSibling of siblings) {
+          const sibling = parseOutboxRow(rawSibling);
+          if (sibling.processedAt !== null || sibling.failedAt !== null) {
+            continue;
+          }
+          const isFailing = sibling.id === row.id;
+          await tx.store.put({
+            ...sibling,
+            attempts: isFailing ? sibling.attempts + 1 : sibling.attempts,
+            lastError: isFailing ? failure.error : sibling.lastError,
+            nextAttemptAt: null,
+            failedAt: now,
+            ...unclaimed,
+          });
+        }
       }
 
       await tx.done;
@@ -199,5 +253,93 @@ export class IndexedDbOutboxRepository implements OutboxRepository {
       await tx.done;
       return { deleted };
     });
+  }
+
+  listQuarantined(): Promise<readonly QuarantinedAggregate[]> {
+    return mapIdbError("Failed to list quarantined outbox events", async () => {
+      const tx = this.db.transaction("outbox", "readonly");
+      const groups = new Map<string, QuarantinedEntry[]>();
+      await walk(tx, (row) => {
+        if (!isQuarantined(row) || row.failedAt === null) return;
+        const entries = groups.get(row.aggregateId) ?? [];
+        entries.push({
+          id: row.id,
+          type: row.type,
+          occurredAt: new Date(row.occurredAt),
+          attempts: row.attempts,
+          lastError: row.lastError,
+          failedAt: new Date(row.failedAt),
+        });
+        groups.set(row.aggregateId, entries);
+      });
+      await tx.done;
+      return [...groups.entries()].map(([aggregateId, entries]) => ({
+        aggregateId,
+        entries,
+      }));
+    });
+  }
+
+  requeueQuarantined(aggregateId: string): Promise<void> {
+    return mapIdbError("Failed to requeue quarantined events", async () => {
+      const tx = this.db.transaction("outbox", "readwrite");
+      const rows = await tx.store.index("byAggregateId").getAll(aggregateId);
+      for (const raw of rows) {
+        const row = parseOutboxRow(raw);
+        if (!isQuarantined(row)) continue;
+        await tx.store.put({
+          ...row,
+          attempts: 0,
+          lastError: null,
+          nextAttemptAt: null,
+          failedAt: null,
+          ...unclaimed,
+        });
+      }
+      await tx.done;
+    });
+  }
+
+  discardQuarantined(aggregateId: string): Promise<void> {
+    return mapIdbError("Failed to discard quarantined events", async () => {
+      const tx = this.db.transaction("outbox", "readwrite");
+      const rows = await tx.store.index("byAggregateId").getAll(aggregateId);
+      for (const raw of rows) {
+        const row = parseOutboxRow(raw);
+        if (!isQuarantined(row)) continue;
+        await tx.store.delete(row.seq);
+      }
+      await tx.done;
+    });
+  }
+
+  countUnprocessed(): Promise<UnprocessedCounts> {
+    return mapIdbError(
+      "Failed to count unprocessed outbox events",
+      async () => {
+        const tx = this.db.transaction("outbox", "readonly");
+        let pending = 0;
+        let quarantined = 0;
+        await walk(tx, (row) => {
+          if (!isUnprocessed(row)) return;
+          if (row.failedAt === null) pending += 1;
+          else quarantined += 1;
+        });
+        await tx.done;
+        return { pending, quarantined };
+      },
+    );
+  }
+}
+
+/** Visits every row in `seq` order within the given transaction. */
+async function walk<Mode extends IDBTransactionMode>(
+  tx: IDBPTransaction<AppDbSchema, ["outbox"], Mode>,
+  visit: (row: OutboxRow) => void,
+): Promise<void> {
+  let cursor = await tx.store.openCursor();
+  while (cursor !== null) {
+    visit(parseOutboxRow(cursor.value));
+    cursor = await cursor.continue();
   }
 }

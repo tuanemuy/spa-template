@@ -1,4 +1,5 @@
 import {
+  deleteIndexedDb,
   type IndexedDbDatabase,
   openIndexedDb,
 } from "@repo/core/adapters/indexeddb/client";
@@ -25,13 +26,19 @@ export type CreateBrowserContainerOptions = Readonly<{
 export type BrowserRuntime = Readonly<{
   container: BrowserContainer;
   db: IndexedDbDatabase;
+  /** Releases the connection; the data stays. */
   close: () => void;
+  /**
+   * Closes the connection and deletes the workspace database. The caller
+   * (logout) is responsible for the "outbox has drained" check — nothing
+   * here re-verifies it.
+   */
+  destroy: () => Promise<void>;
 }>;
 
 /**
  * Opens the workspace database and wires the browser container on top
- * of it. `close` releases the connection; the database itself is only
- * deleted on logout, and only once the outbox has drained.
+ * of it.
  */
 export async function createBrowserContainer(
   options: CreateBrowserContainerOptions,
@@ -67,5 +74,9 @@ export async function createBrowserContainer(
     container,
     db,
     close: () => db.close(),
+    destroy: async () => {
+      db.close();
+      await deleteIndexedDb(options.workspaceId);
+    },
   };
 }
