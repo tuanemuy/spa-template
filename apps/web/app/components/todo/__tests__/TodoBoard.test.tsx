@@ -12,8 +12,11 @@ import {
 } from "@testing-library/react";
 import { memo, type ReactNode } from "react";
 import { afterEach, describe, expect, it } from "vitest";
+import { CommandProvider } from "@/commands/context";
+import { createCommandRegistry } from "@/commands/registry";
 import { RuntimeProvider } from "@/store/context";
 import { type AppRuntime, bootstrapRuntime } from "@/store/runtime";
+import { createTodoListUi, TodoListUiProvider } from "@/store/todoListUi";
 import { useTodo } from "@/store/todoQueries";
 import { NoopTabChannel } from "@/sync/broadcastTabChannel";
 import { SingleTabLeaderLock } from "@/sync/webLocksLeaderLock";
@@ -67,7 +70,15 @@ function Providers({
   runtime: AppRuntime;
   children: ReactNode;
 }) {
-  return <RuntimeProvider value={runtime}>{children}</RuntimeProvider>;
+  return (
+    <RuntimeProvider value={runtime}>
+      <CommandProvider registry={createCommandRegistry({ isMac: true })}>
+        <TodoListUiProvider ui={createTodoListUi()}>
+          {children}
+        </TodoListUiProvider>
+      </CommandProvider>
+    </RuntimeProvider>
+  );
 }
 
 async function flush(): Promise<void> {
@@ -76,16 +87,26 @@ async function flush(): Promise<void> {
   });
 }
 
+async function renderBoard(): Promise<AppRuntime> {
+  const runtime = await makeRuntime();
+  render(
+    <Providers runtime={runtime}>
+      <TodoBoard />
+    </Providers>,
+  );
+  await flush();
+  return runtime;
+}
+
+const press = (key: string, init: KeyboardEventInit = {}) =>
+  fireEvent.keyDown(document.body, { key, ...init });
+
+const selectedRow = (): HTMLElement | null =>
+  document.querySelector("li[data-selected]");
+
 describe("TodoBoard", () => {
   it("hydrates from IndexedDB, toggles optimistically, and persists the toggle", async () => {
-    const runtime = await makeRuntime();
-
-    render(
-      <Providers runtime={runtime}>
-        <TodoBoard />
-      </Providers>,
-    );
-    await flush();
+    const runtime = await renderBoard();
 
     expect(screen.getByText("Todos (2)")).toBeTruthy();
     const alpha = screen.getByLabelText("alpha") as HTMLInputElement;
@@ -109,16 +130,9 @@ describe("TodoBoard", () => {
   });
 
   it("adds a todo through the form and the row survives a re-hydration", async () => {
-    const runtime = await makeRuntime();
+    const runtime = await renderBoard();
 
-    render(
-      <Providers runtime={runtime}>
-        <TodoBoard />
-      </Providers>,
-    );
-    await flush();
-
-    fireEvent.change(screen.getByLabelText("タイトル"), {
+    fireEvent.change(screen.getByLabelText(/タイトル/), {
       target: { value: "gamma" },
     });
     fireEvent.submit(
@@ -127,6 +141,8 @@ describe("TodoBoard", () => {
         .closest("form") as HTMLFormElement,
     );
     expect(screen.getByText("Todos (3)")).toBeTruthy();
+    // The new row takes the keyboard selection.
+    expect(selectedRow()?.textContent).toContain("gamma");
     await flush();
 
     const persisted = await runtime.container.todoRepository.findAll();
@@ -138,14 +154,7 @@ describe("TodoBoard", () => {
   });
 
   it("renames inline, optimistically, and persists the new title", async () => {
-    const runtime = await makeRuntime();
-
-    render(
-      <Providers runtime={runtime}>
-        <TodoBoard />
-      </Providers>,
-    );
-    await flush();
+    const runtime = await renderBoard();
 
     fireEvent.click(screen.getByRole("button", { name: "alpha を編集" }));
     const field = screen.getByLabelText("タイトルを編集") as HTMLInputElement;
@@ -164,14 +173,7 @@ describe("TodoBoard", () => {
   });
 
   it("deletes from the list owner, optimistically, and writes a tombstone", async () => {
-    const runtime = await makeRuntime();
-
-    render(
-      <Providers runtime={runtime}>
-        <TodoBoard />
-      </Providers>,
-    );
-    await flush();
+    const runtime = await renderBoard();
 
     fireEvent.click(screen.getByRole("button", { name: "beta を削除" }));
     // Optimistic: gone before the IDB write settles.
@@ -212,5 +214,102 @@ describe("TodoBoard", () => {
 
     expect(renders.get(ID_A)).toBeGreaterThan(before.get(ID_A) ?? 0);
     expect(renders.get(ID_B)).toBe(before.get(ID_B));
+  });
+
+  describe("keyboard", () => {
+    it("j / k move the selection and x toggles the selected row", async () => {
+      const runtime = await renderBoard();
+      expect(selectedRow()).toBeNull();
+
+      press("j");
+      expect(selectedRow()?.textContent).toContain("beta");
+      press("j");
+      expect(selectedRow()?.textContent).toContain("alpha");
+      press("j");
+      expect(selectedRow()?.textContent).toContain("alpha");
+      press("k");
+      expect(selectedRow()?.textContent).toContain("beta");
+
+      press("x");
+      expect((screen.getByLabelText("beta") as HTMLInputElement).checked).toBe(
+        true,
+      );
+      await flush();
+      const persisted = await runtime.container.todoRepository.findAll();
+      expect(persisted.find((t) => t.id === ID_B)?.status).toBe("completed");
+
+      press("x");
+      expect((screen.getByLabelText("beta") as HTMLInputElement).checked).toBe(
+        false,
+      );
+      await flush();
+    });
+
+    it("e opens the inline editor for the selected row and Escape closes it", async () => {
+      await renderBoard();
+
+      press("e");
+      expect(screen.queryByLabelText("タイトルを編集")).toBeNull();
+
+      press("j");
+      press("e");
+      const field = screen.getByLabelText("タイトルを編集") as HTMLInputElement;
+      expect(field.value).toBe("beta");
+
+      // Letters typed into the editor are text, not shortcuts.
+      fireEvent.keyDown(field, { key: "x" });
+      expect((screen.getByLabelText("alpha") as HTMLInputElement).checked).toBe(
+        false,
+      );
+
+      fireEvent.keyDown(field, { key: "Escape" });
+      expect(screen.queryByLabelText("タイトルを編集")).toBeNull();
+      expect(selectedRow()?.textContent).toContain("beta");
+    });
+
+    it("Backspace deletes the selected row and hands the selection to its neighbour", async () => {
+      const runtime = await renderBoard();
+
+      press("j");
+      press("Backspace");
+      expect(screen.getByText("Todos (1)")).toBeTruthy();
+      expect(selectedRow()?.textContent).toContain("alpha");
+      await flush();
+
+      const persisted = await runtime.container.todoRepository.findAll();
+      expect(persisted.map((t) => t.id)).toEqual([ID_A]);
+
+      press("Backspace");
+      expect(screen.getByText("Todos (0)")).toBeTruthy();
+      expect(selectedRow()).toBeNull();
+      await flush();
+    });
+
+    it("c focuses the create field, where letters are typing again", async () => {
+      await renderBoard();
+      press("j");
+
+      press("c");
+      const field = screen.getByLabelText(/タイトル/) as HTMLInputElement;
+      expect(document.activeElement).toBe(field);
+
+      fireEvent.keyDown(field, { key: "x" });
+      expect((screen.getByLabelText("beta") as HTMLInputElement).checked).toBe(
+        false,
+      );
+
+      fireEvent.keyDown(field, { key: "Escape" });
+      expect(document.activeElement).not.toBe(field);
+    });
+
+    it("clicking a row selects it and Escape clears the selection", async () => {
+      await renderBoard();
+
+      fireEvent.click(screen.getByText("alpha").closest("li") as HTMLElement);
+      expect(selectedRow()?.textContent).toContain("alpha");
+
+      press("Escape");
+      expect(selectedRow()).toBeNull();
+    });
   });
 });

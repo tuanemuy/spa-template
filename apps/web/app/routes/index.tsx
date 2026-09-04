@@ -1,4 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { Kbd } from "@/components/ui/Kbd";
 
 export const Route = createFileRoute("/")({
   component: LandingPage,
@@ -13,7 +14,10 @@ function LandingPage() {
         のリファレンステンプレート。
       </p>
       <p>
-        <Link to="/todo">Todo を試す →</Link>
+        <Link to="/todo">Todo を試す →</Link> <Kbd chord="g t" />
+      </p>
+      <p>
+        <Kbd chord="mod+k" /> でコマンドパレットが開く。
       </p>
     </main>
   );

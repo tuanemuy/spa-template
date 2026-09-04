@@ -1,4 +1,13 @@
-import { type FormEvent, memo, useId, useState } from "react";
+import {
+  type FormEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import { useCommands } from "@/commands/context";
 import { displayError } from "@/presentation/errorDisplay";
 import {
   type SerializedError,
@@ -6,6 +15,11 @@ import {
 } from "@/presentation/serializedError";
 import { validateInput } from "@/presentation/validator";
 import { useRuntime } from "@/store/context";
+import {
+  useIsTodoSelected,
+  useTodoIntent,
+  useTodoListUi,
+} from "@/store/todoListUi";
 import { useTodo } from "@/store/todoQueries";
 import { renameTodoSchema, TODO_TITLE_MAX_LENGTH } from "../schema";
 
@@ -27,34 +41,91 @@ function todoErrorMessage(error: SerializedError): string {
 }
 
 /**
- * One row. Subscribes to its own record by id, so only a change to this
- * record re-renders it. `memo` keeps a parent re-render (membership
- * change) from cascading into rows whose props are unchanged.
+ * One row. Subscribes to its own record by id and to its own `selected`
+ * flag, so only a change to this record — or the selection entering or
+ * leaving it — re-renders it. `memo` keeps a parent re-render
+ * (membership change) from cascading into rows whose props are unchanged.
  *
  * Toggle and rename are in-item mutations, applied optimistically by the
  * action; nothing is disabled while the write is in flight because the
  * write is local and there is nothing to wait for. An error rolls the row
  * back and is shown inline.
+ *
+ * While selected, the row owns the single-letter shortcuts that act on
+ * it (`e` rename, `x` toggle, ⌫ delete) and consumes `edit` intents from
+ * the palette. Delete goes back to the list through `onDelete`.
  */
 export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
   const { todos, actions } = useRuntime();
+  const ui = useTodoListUi();
   const todo = useTodo(todos.collection, id);
+  const selected = useIsTodoSelected(ui, id);
+  const editIntent = useTodoIntent(ui, "edit", id);
   const [error, setError] = useState<SerializedError | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
+  const rowRef = useRef<HTMLLIElement>(null);
   const checkboxId = useId();
   const errorId = useId();
 
-  if (todo === undefined) return null;
-
-  const completed = todo.status === "completed";
-  const editing = draft !== null;
+  const title = todo?.title;
+  const completed = todo?.status === "completed";
 
   const report = (cause: unknown) => setError(serializeError(cause));
+
+  const beginEdit = useCallback(() => {
+    if (title === undefined) return;
+    setError(null);
+    setDraft(title);
+  }, [title]);
 
   const onToggle = (checked: boolean) => {
     setError(null);
     actions.toggleTodo(id, checked).isPersisted.promise.catch(report);
   };
+
+  useEffect(() => {
+    if (editIntent === null) return;
+    beginEdit();
+    ui.settle(editIntent);
+  }, [editIntent, beginEdit, ui]);
+
+  useEffect(() => {
+    if (!selected) return;
+    rowRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
+
+  useCommands(
+    selected && todo !== undefined
+      ? [
+          {
+            id: "todo.rename",
+            label: "名前を変更",
+            group: "Todo",
+            keys: ["e", "enter"],
+            run: beginEdit,
+          },
+          {
+            id: "todo.toggle",
+            label: completed ? "未完了に戻す" : "完了にする",
+            group: "Todo",
+            keys: ["x"],
+            run: () => onToggle(!completed),
+          },
+          {
+            id: "todo.delete",
+            label: "削除",
+            group: "Todo",
+            keys: ["backspace", "delete"],
+            run: () => onDelete(id),
+          },
+        ]
+      : undefined,
+    1,
+  );
+
+  if (todo === undefined) return null;
+
+  const editing = draft !== null;
 
   const onRename = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -73,7 +144,13 @@ export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
   };
 
   return (
-    <li>
+    // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard selection is the list's `j` / `k`
+    <li
+      ref={rowRef}
+      data-selected={selected ? "" : undefined}
+      onClick={() => ui.select(id)}
+      className="rounded-sm data-selected:bg-primary-lighter data-selected:ring-1 data-selected:ring-primary-light"
+    >
       <input
         id={checkboxId}
         type="checkbox"
@@ -92,7 +169,7 @@ export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
               if (event.key === "Escape") setDraft(null);
             }}
             maxLength={TODO_TITLE_MAX_LENGTH}
-            // biome-ignore lint/a11y/noAutofocus: the field appears in response to the user's own click
+            // biome-ignore lint/a11y/noAutofocus: the field appears in response to the user's own action
             autoFocus
           />
           <button type="submit">保存</button>
@@ -110,10 +187,7 @@ export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
           <button
             type="button"
             aria-label={`${todo.title} を編集`}
-            onClick={() => {
-              setError(null);
-              setDraft(todo.title);
-            }}
+            onClick={beginEdit}
           >
             編集
           </button>

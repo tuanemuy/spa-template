@@ -1,5 +1,6 @@
 import { createRootRoute, Outlet } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
+import { AppFrame } from "@/components/app/AppFrame";
 import { sanitizeRouteError } from "@/presentation/errorDisplay";
 
 // Devtools stay out of the production bundle: the dynamic import is only
@@ -29,13 +30,13 @@ export const Route = createRootRoute({
 
 function RootComponent() {
   return (
-    <>
+    <AppFrame>
       <Outlet />
       {RouterDevtools !== null ? (
         <Suspense fallback={null}>
           <RouterDevtools />
         </Suspense>
       ) : null}
-    </>
+    </AppFrame>
   );
 }

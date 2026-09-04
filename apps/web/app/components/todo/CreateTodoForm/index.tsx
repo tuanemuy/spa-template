@@ -1,4 +1,6 @@
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useId, useRef, useState } from "react";
+import { useCommands } from "@/commands/context";
+import { Kbd } from "@/components/ui/Kbd";
 import { displayError } from "@/presentation/errorDisplay";
 import {
   type SerializedError,
@@ -6,6 +8,7 @@ import {
 } from "@/presentation/serializedError";
 import { validateInput } from "@/presentation/validator";
 import { useRuntime } from "@/store/context";
+import { useTodoListUi } from "@/store/todoListUi";
 import { createTodoSchema, TODO_TITLE_MAX_LENGTH } from "../schema";
 
 const validateCreateTodo = validateInput(createTodoSchema);
@@ -15,14 +18,29 @@ const validateCreateTodo = validateInput(createTodoSchema);
  * dispatches the optimistic action, and clears the field immediately —
  * the new row is already in the list by the time this returns. A
  * persistence failure surfaces afterwards and the row disappears again.
+ *
+ * `c` focuses the field from anywhere on the page; Escape hands the
+ * keyboard back to the list.
  */
 export function CreateTodoForm() {
   const { actions } = useRuntime();
+  const ui = useTodoListUi();
   const [title, setTitle] = useState("");
   const [error, setError] = useState<SerializedError | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   const titleErrorId = useId();
   const summaryErrorId = useId();
+
+  useCommands([
+    {
+      id: "todo.create",
+      label: "新しい Todo",
+      group: "Todo",
+      keys: ["c"],
+      run: () => inputRef.current?.focus(),
+    },
+  ]);
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -36,8 +54,9 @@ export function CreateTodoForm() {
       return;
     }
 
-    const { transaction } = actions.createTodo(input.title);
+    const { id, transaction } = actions.createTodo(input.title);
     setTitle("");
+    ui.select(id);
     transaction.isPersisted.promise.catch((cause: unknown) => {
       setError(serializeError(cause));
     });
@@ -54,13 +73,19 @@ export function CreateTodoForm() {
 
   return (
     <form onSubmit={onSubmit}>
-      <label htmlFor={titleId}>タイトル</label>
+      <label htmlFor={titleId}>
+        タイトル <Kbd chord="c" />
+      </label>
       <input
+        ref={inputRef}
         id={titleId}
         name="title"
         type="text"
         value={title}
         onChange={(event) => setTitle(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") event.currentTarget.blur();
+        }}
         maxLength={TODO_TITLE_MAX_LENGTH}
         required
         aria-invalid={titleFieldErrors !== undefined}

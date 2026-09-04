@@ -16,6 +16,24 @@ export function useTodoIds(collection: TodoCollection) {
   );
 }
 
+/**
+ * What the palette searches: every row's id / title / status, newest
+ * first. This re-emits on any row change, so subscribe only while the
+ * palette is open.
+ */
+export function useTodoSummaries(collection: TodoCollection) {
+  return useLiveQuery((q) =>
+    q
+      .from({ todo: collection })
+      .orderBy(({ todo }) => todo.id, "desc")
+      .select(({ todo }) => ({
+        id: todo.id,
+        title: todo.title,
+        status: todo.status,
+      })),
+  );
+}
+
 /** One row, subscribed by its own id. Only this row's changes re-render. */
 export function useTodo(
   collection: TodoCollection,

@@ -1,7 +1,10 @@
 import { Link, Outlet } from "@tanstack/react-router";
 import { useState } from "react";
+import { useCommands } from "@/commands/context";
+import { usePalette } from "@/components/palette/context";
 import { QuarantinePanel } from "@/components/sync/QuarantinePanel";
 import { SyncStatus } from "@/components/sync/SyncStatus";
+import { Kbd } from "@/components/ui/Kbd";
 import { displayError } from "@/presentation/errorDisplay";
 import { useRuntime } from "@/store/context";
 
@@ -12,6 +15,7 @@ import { useRuntime } from "@/store/context";
  */
 export function TodoShell() {
   const { logout } = useRuntime();
+  const palette = usePalette();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
@@ -37,15 +41,35 @@ export function TodoShell() {
     }
   };
 
+  useCommands([
+    {
+      id: "view.sidebar",
+      label: sidebarOpen ? "サイドバーを閉じる" : "サイドバーを開く",
+      group: "表示",
+      keys: ["["],
+      run: () => setSidebarOpen((v) => !v),
+    },
+    {
+      id: "session.logout",
+      label: "ログアウト",
+      group: "セッション",
+      run: () => void onLogout(),
+    },
+  ]);
+
   return (
     <div>
       <header>
         <button type="button" onClick={() => setSidebarOpen((v) => !v)}>
-          {sidebarOpen ? "サイドバーを閉じる" : "サイドバーを開く"}
+          {sidebarOpen ? "サイドバーを閉じる" : "サイドバーを開く"}{" "}
+          <Kbd chord="[" />
         </button>
         <nav>
           <Link to="/">← Home</Link>
         </nav>
+        <button type="button" onClick={palette.open}>
+          コマンド <Kbd chord="mod+k" />
+        </button>
         <SyncStatus />
         <button type="button" onClick={onLogout} disabled={loggingOut}>
           ログアウト
@@ -56,14 +80,18 @@ export function TodoShell() {
       </header>
       <div>
         {sidebarOpen ? (
-          <aside>
+          <aside className="motion-safe:animate-slide-in-left">
             <nav>
               <ul>
                 <li>
-                  <Link to="/todo">一覧</Link>
+                  <Link to="/todo">
+                    一覧 <Kbd chord="g t" />
+                  </Link>
                 </li>
                 <li>
-                  <Link to="/todo/about">このテンプレについて</Link>
+                  <Link to="/todo/about">
+                    このテンプレについて <Kbd chord="g a" />
+                  </Link>
                 </li>
               </ul>
             </nav>

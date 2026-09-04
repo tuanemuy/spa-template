@@ -70,4 +70,53 @@
   --shadow-lg: var(--shadow-lg);
 
   --transition-default: var(--transition-default);
+
+  /* Motion — see tokens.css. Use as `animate-pop-in`, `ease-standard`,
+     `duration-(--speed-quick)`. */
+  --ease-standard: var(--ease-standard);
+  --default-transition-duration: var(--speed-quick);
+  --default-transition-timing-function: var(--ease-standard);
+
+  --animate-fade-in: fade-in var(--speed-quick) var(--ease-standard) both;
+  --animate-fade-out: fade-out var(--speed-exit) var(--ease-standard) both;
+  --animate-pop-in: pop-in var(--speed-quick) var(--ease-standard) both;
+  --animate-slide-in-left: slide-in-left var(--speed-regular)
+    var(--ease-standard) both;
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes fade-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(-0.25rem) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes slide-in-left {
+    from {
+      opacity: 0;
+      transform: translateX(-0.75rem);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
 }

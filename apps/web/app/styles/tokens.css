@@ -69,5 +69,26 @@
   --shadow-md: 0 4px 8px -2px oklch(0 0 0 / 0.1);
   --shadow-lg: 0 12px 24px -6px oklch(0 0 0 / 0.15);
 
-  --transition-default: 200ms cubic-bezier(0.4, 0, 0.2, 1);
+  /*
+   * Motion. Only `transform` and `opacity` animate (compositor-only: no
+   * layout, no paint), and everything is short — appearing is `quick`,
+   * disappearing is a 150ms fade. `regular` / `slow` are for spatial
+   * moves (a panel sliding in), never for hover feedback.
+   */
+  --speed-quick: 0.1s;
+  --speed-regular: 0.25s;
+  --speed-slow: 0.35s;
+  --speed-exit: 0.15s;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  --transition-default: var(--speed-quick) var(--ease-standard);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --speed-quick: 0s;
+    --speed-regular: 0s;
+    --speed-slow: 0s;
+    --speed-exit: 0s;
+  }
 }

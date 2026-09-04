@@ -316,9 +316,20 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - `pnpm dev` は web と sync-server を並列に起動する（`dev:web` / `dev:sync` で個別）。Vite は `/sync` を `SYNC_SERVER_URL`（既定 `http://localhost:3001`）へ ws 込みでプロキシする。本番は `pnpm build` 後に `STATIC_ROOT=../web/dist pnpm start`。
 - テストの対応: 可換 / LWW / delete 優先と同一バッチ順序は `application/sync/__tests__/applyPushedEvent.integration.test.ts`、`ConflictError → retryable` は同 `applyPushedEvent.test.ts`、`seq < syncSeq` の無視・echo で pending が残ること・ロールバックで cursor が進まないことは `applyRemoteChange.integration.test.ts`、オフライン初回起動と `410` からのやり直しで outbox が残ることは `bootstrap.integration.test.ts` / `downlink.integration.test.ts`、ws 先行購読のバッファは `downlink.integration.test.ts`、購読者登録と commit の競合は `apps/sync-server/src/__tests__/app.integration.test.ts`、実ソケットと `426` は同 `server.integration.test.ts`、`401` / `426` で relay が止まることは `apps/web/app/sync/__tests__/relayRunner.test.ts`、2 ブラウザ間の伝播・quarantine とロールバック・オフライン後の同期は `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts`。サーバーはクライアントと同じ domain を持つため usecase が通した event を `rejected(business)` にできず、E2E の rejection は gateway 側でサーバーの実 `findChange` を添えて模擬している。
 
-### Phase 5: 速さのデザイン
+### Phase 5: 速さのデザイン（完了）
 
 1 文字 / 2 文字のキーボードショートカット、`cmdk` のコマンドパレット、アニメーショントークン（`--speed-quick: .1s` / `--speed-regular: .25s` / `--speed-slow: .35s`、`transform` と `opacity` のみ）を入れる。
+
+実装時の補足:
+
+- ショートカットとパレットは 1 つのプリミティブ `Command`（`apps/web/app/commands/registry.ts`）に載せた。コンポーネントは自分の状態で意味を持つコマンドだけを `useCommands` で登録する（選択中の行が `名前を変更` / `完了にする` / `削除` を、一覧が `j` / `k` を、シェルが `[` を登録する）ので、registry の内容がそのまま「今できること」になり、パレットは registry を並べるだけで文脈依存になる。キーを持たないコマンド（ログアウト）はパレット専用、`hidden` のコマンド（`j` / `k` / `Escape`）はキーボード専用。
+- コードの照合は `commands/chord.ts` の純粋関数。`"g h"` のような 2 文字シーケンスは prefix を 1 秒保持し、続きが無ければ prefix を捨てて 2 文字目を単独で照合する。`mod` は macOS で ⌘、他で Ctrl。`?` のような shift 付き記号は `event.key` の文字で照合し shift フラグを見ない。
+- テキスト入力中（`input` / `textarea` / `contenteditable`、ただし checkbox 等は除く）は `whileTyping` のコマンド（⌘K）だけが発火する。`Enter` / `Space` はボタンやリンク上では要素自身の活性化に譲る。IME 変換中（`isComposing`）は無視する。
+- 割り当て: `c` 新規作成（入力欄へフォーカス）、`j` / `k` / `↑` / `↓` 選択の移動、`e` / `Enter` 名前の変更、`x` 完了の切り替え、`⌫` / `Delete` 削除（確認なし。選択は隣の行へ移る）、`Escape` 選択解除、`[` サイドバー、`g h` / `g t` / `g a` 移動、`⌘K` / `?` パレット。
+- 選択行は `store/todoListUi.tsx` の外部 store に置く。行は自分の `selected` フラグだけを購読するので、選択の移動で再レンダリングされるのは出入りする 2 行だけ。パレットのように行を所有しない場所からの操作は `intent`（`edit` は行が、`delete` は一覧が消費する）で所有者に依頼する。削除の所有権（一覧）はそのまま。
+- パレットは `cmdk` + Radix `Dialog`（`radix-ui`）。`shouldFilter={false}` にして `components/palette/search.ts` の正規化済み部分一致で自前に絞り込み、Todo は先頭 10 件に制限する（collection 全体の live query はパレットが開いている間だけ購読する）。何にも一致しない入力は「Todo として作成」になる。選んだアクションは `onCloseAutoFocus` で、つまりダイアログが消えてから実行する。閉じる前に実行すると、まだ生きている focus trap がインライン編集欄からフォーカスを奪い返すため。
+- モーショントークンは `styles/tokens.css`（`--speed-quick` / `--speed-regular` / `--speed-slow` / `--speed-exit: .15s` / `--ease-standard`）と `styles/theme.css` の `--animate-fade-in` / `fade-out` / `pop-in` / `slide-in-left`。keyframes は `opacity` と `transform` しか触らない。出現は `quick`、消失は `exit`（150ms のフェード）。`prefers-reduced-motion` では全 speed を `0s` にし、クラス側も `motion-safe:` で付ける。
+- テストの対応: コード照合と registry の優先順位・入力中の抑制・prefix のタイムアウトは `commands/__tests__/`、検索は `components/palette/__tests__/search.test.ts`、`j` / `k` / `x` / `e` / `⌫` / `c` / `Escape` と行クリックは `components/todo/__tests__/TodoBoard.test.tsx`、⌘K での開閉・文脈依存のコマンド・Todo 検索・クエリからの作成は `components/palette/__tests__/CommandPalette.test.tsx`（jsdom。`ResizeObserver` と `scrollIntoView` をスタブする）。
 
 ### Phase 6: ロード最適化
 
