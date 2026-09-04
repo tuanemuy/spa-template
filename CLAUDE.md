@@ -16,7 +16,8 @@ Guidance for Claude Code working in this repository.
 pnpm monorepo. One lockfile at the root; packages resolve each other via package `exports` pointing straight at `.ts` sources (no build step for internal packages). `@repo/core` exposes a single flat rule — `"./*": "./src/*.ts"` — so every subpath maps 1:1 to a file and there is no barrel to import from.
 
 - `packages/core` (`@repo/core`) — domain / application / adapters + shared `lib/` primitives. Framework-free; imported everywhere as `@repo/core/*`.
-- `apps/web` (`@repo/web`) — the TanStack Start app: routes, components, the presentation layer, the Node server entry and worker runner, `scripts/`, and the runtime configs (vite / drizzle).
+- `apps/web` (`@repo/web`) — the Vite + TanStack Router CSR app: routes, components, the presentation layer, the TanStack DB store and the tab / relay coordination.
+- `apps/sync-server` (`@repo/sync-server`) — the Hono sync server: `/sync/push` / `/sync/pull` / `/sync/ws`, static serving of the built SPA, migrations on boot.
 - Root — shared tooling only: Biome, vitest orchestration configs, delegating scripts. `@types/*` are publicly hoisted (see `pnpm-workspace.yaml`) so `.d.ts` files inside the pnpm store can resolve `react` / `vitest` types.
 
 A future app (MCP server, CLI, …) is a new `apps/*` package that declares `"@repo/core": "workspace:*"` and owns its DI wiring or reuses one from `packages/core/src/application/di/`. No tsconfig `paths` mirror is needed.
@@ -25,11 +26,11 @@ A future app (MCP server, CLI, …) is a new `apps/*` package that declares `"@r
 
 Run from the repo root — root scripts delegate to `@repo/web` / `@repo/core` where relevant:
 
-- `pnpm dev` / `pnpm build` / `pnpm preview` (Vite, CSR)
+- `pnpm dev` (web + sync server in parallel; `pnpm dev:web` / `pnpm dev:sync` individually) / `pnpm build` (Vite, CSR) / `pnpm preview` / `pnpm start` (sync server; set `STATIC_ROOT=../web/dist` to serve the build)
 - `pnpm lint` / `pnpm lint:fix` / `pnpm format` / `pnpm format:check` (Biome, whole repo)
 - `pnpm typecheck` (root `tsgo` for the vitest configs + `pnpm -r typecheck` across packages)
 - `pnpm test` / `pnpm test:unit` / `pnpm test:integration` (vitest runs at the root, spanning `apps/web` and `packages/core`; the IndexedDB adapter runs in Node against `fake-indexeddb`, the libSQL adapter against per-test temp files)
-- `pnpm db:generate` (drizzle-kit, libSQL schema → `packages/core/src/adapters/libsql/migrations`)
+- `pnpm db:generate` (drizzle-kit, libSQL schema → `packages/core/src/adapters/libsql/migrations`) / `pnpm db:migrate` (apply them to the sync server's database; the server also does this on boot)
 - Web-only scripts not delegated at the root: `pnpm --filter @repo/web <script>` (or run inside `apps/web`)
 
 After changes: `pnpm typecheck && pnpm lint:fix && pnpm format`.
@@ -83,10 +84,10 @@ Each of these is enforced in code and documented in library-level JSDoc at the r
 
 ## Reference runtimes
 
-The repository is mid-migration to an IndexedDB-centred local-first SPA with a thin sync server — see `docs/architecture_spa.md` for the decision record and the phase plan. Phases 1–3 are done: the Cloudflare / AWS / GCP runtimes and the TanStack Start server are gone, `apps/web` is a CSR app whose reads and writes go to IndexedDB, every mutation is optimistic, and the leader tab drains the outbox through a `SyncGateway` that is still a null adapter (Phase 4 adds the server). The Frontend section above still describes the pre-migration RSC design and is rewritten in Phase 7; until then `docs/architecture_spa.md` is authoritative for the frontend.
+The repository is mid-migration to an IndexedDB-centred local-first SPA with a thin sync server — see `docs/architecture_spa.md` for the decision record and the phase plan. Phases 1–4 are done: the Cloudflare / AWS / GCP runtimes and the TanStack Start server are gone, `apps/web` is a CSR app whose reads and writes go to IndexedDB, every mutation is optimistic, the leader tab pushes the outbox to `apps/sync-server` over HTTP and takes the server's changes back over a WebSocket subscription + pull, and replicas converge through `applyTodoEvent` on both sides. The Frontend section above still describes the pre-migration RSC design and is rewritten in Phase 7; until then `docs/architecture_spa.md` is authoritative for the frontend.
 
-- **Browser**: `apps/web/app/main.tsx` boots via `apps/web/app/store/runtime.ts` → `packages/core/src/application/di/browser.ts` (`createBrowserContainer`), which opens the workspace database through `packages/core/src/adapters/indexeddb/`. `apps/web/app/store/` holds the TanStack DB read model (`todoCollection.ts`), the optimistic actions that call usecases (`todoActions.ts`), and the live-query hooks (`todoQueries.ts`). `apps/web/app/sync/` holds the tab coordination: the `TabChannel` / `LeaderLock` ports with their BroadcastChannel / Web Locks implementations, the relay runner that only the leader tab runs, and the status store the sync indicator and quarantine panel read. `packages/core/src/application/sync/` holds the `SyncGateway` port and the dispatcher that maps its results onto outbox outcomes.
-- **libSQL**: `packages/core/src/adapters/libsql/` and `adapters/node/` are kept for the Phase 4 sync server and are exercised only by integration tests until then. `docs/runtime_node.md` describes the removed Node server and is rewritten in Phase 7.
+- **Browser**: `apps/web/app/main.tsx` boots via `apps/web/app/store/runtime.ts` → `packages/core/src/application/di/browser.ts` (`createBrowserContainer`), which opens the workspace database through `packages/core/src/adapters/indexeddb/`. `apps/web/app/store/` holds the TanStack DB read model (`todoCollection.ts`), the optimistic actions that call usecases (`todoActions.ts`), and the live-query hooks (`todoQueries.ts`). `apps/web/app/sync/` holds the tab coordination: the `TabChannel` / `LeaderLock` ports with their BroadcastChannel / Web Locks implementations, the relay runner that only the leader tab runs, and the status store the sync indicator and quarantine panel read. `packages/core/src/application/sync/` holds the `SyncGateway` port (HTTP implementation in `adapters/http/syncGateway.ts`), the dispatcher that maps push results onto outbox outcomes, `applyRemoteChange` / `bootstrap` (snapshot in, pending events re-folded on top, one replica transaction) and the downlink (subscribe → `ready` → pull → buffered changes). Startup bootstraps only when `meta.cursor` is absent.
+- **Sync server**: `apps/sync-server` is a Hono + `@hono/node-server` process over libSQL (`packages/core/src/application/di/syncServer.ts` → `adapters/libsql/repositories/syncStore.ts`). `POST /sync/push` applies events one at a time through `applyPushedEvent` (single writer, `sync_seq` assigned in the same transaction, `processed_events` for dedupe), `GET /sync/pull` serves snapshots since a cursor (`410` once tombstones past it are pruned), `GET /sync/ws` streams commits in order after a `ready` frame. Every endpoint requires `X-Sync-Protocol` (query `protocol` on the socket) and answers `426` otherwise. In development Vite proxies `/sync` to it; in production it also serves `apps/web/dist`. `docs/runtime_node.md` still describes the removed Node server and is rewritten in Phase 7.
 
 ## Examples
 

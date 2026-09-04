@@ -20,6 +20,12 @@ export function databaseName(workspaceId: string): string {
 // round-trip through zod without a custom codec.
 const timestamp = z.number().int().nonnegative();
 
+// `syncSeq` is the server `seq` at which the row was last synced. Absent on
+// rows the server has not acknowledged yet (a local create still in the
+// outbox, rows written before sync existed), which is why it is optional
+// rather than nullable.
+const syncSeq = z.number().int().nonnegative().optional();
+
 const liveTodoRowSchema = z
   .object({
     id: z.string(),
@@ -28,6 +34,7 @@ const liveTodoRowSchema = z
     version: z.number().int().nonnegative(),
     createdAt: timestamp,
     updatedAt: timestamp,
+    syncSeq,
   })
   .strict();
 
@@ -36,6 +43,7 @@ const tombstoneRowSchema = z
     id: z.string(),
     status: z.literal("deleted"),
     deletedAt: timestamp,
+    syncSeq,
   })
   .strict();
 

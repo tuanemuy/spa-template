@@ -4,7 +4,9 @@ import type { IdempotencyStore } from "../ports/idempotencyStore";
 import type { IdGenerator } from "../ports/idGenerator";
 import type { Logger } from "../ports/logger";
 import type { OutboxRepository } from "../ports/outboxRepository";
+import type { ReplicaUnitOfWorkProvider } from "../ports/replicaUnitOfWork";
 import type { SyncMetaRepository } from "../ports/syncMetaRepository";
+import type { SyncStore } from "../ports/syncStore";
 import type { TodoReader } from "../ports/todoReader";
 
 /**
@@ -52,10 +54,22 @@ export type WorkerContainer = RelayContainer &
   }>;
 
 /**
+ * Downstream-sync container: what `applyRemoteChange`, `bootstrap` and
+ * the downlink need to take the server's changes on board. The replica
+ * unit of work is the transactional path; `syncMetaRepository` is the
+ * out-of-transaction read of the cursor at startup.
+ */
+export type ReplicaContainer = SharedDeps &
+  Readonly<{
+    replicaUnitOfWorkProvider: ReplicaUnitOfWorkProvider;
+    syncMetaRepository: SyncMetaRepository;
+  }>;
+
+/**
  * Browser container. One replica runs the whole pipeline in-process —
  * usecases write through the IndexedDB unit of work, the leader tab's
- * relay drains the same outbox — so it is both the request and the relay
- * container.
+ * relay drains the same outbox and applies what the server sends back —
+ * so it is the request, relay and replica container at once.
  *
  * `todoRepository` is the read-only handle the presentation read model
  * hydrates and re-reads from (each call opens its own read transaction).
@@ -63,7 +77,16 @@ export type WorkerContainer = RelayContainer &
  */
 export type BrowserContainer = RequestContainer &
   RelayContainer &
+  ReplicaContainer &
   Readonly<{
     todoRepository: TodoReader;
-    syncMetaRepository: SyncMetaRepository;
+  }>;
+
+/**
+ * Sync-server container. The server never runs usecases: it applies
+ * pushed events through `syncStore` and serves snapshots from it.
+ */
+export type SyncServerContainer = SharedDeps &
+  Readonly<{
+    syncStore: SyncStore;
   }>;

@@ -1,32 +1,8 @@
 import type { DomainEvent, EventId } from "@repo/core/domain/common/event";
+import type { SyncChange } from "./change";
 
-/**
- * Wire protocol version. Every sync endpoint requires
- * `X-Sync-Protocol: <SYNC_PROTOCOL_VERSION>` and answers `426` on a
- * mismatch; the client then reports `outdated` and stops relaying until
- * it has been reloaded onto the new build.
- */
-export const SYNC_PROTOCOL_VERSION = 1;
-
-/** At-rest primitive projection of a live todo as the server holds it. */
-export type TodoSnapshot = Readonly<{
-  id: string;
-  title: string;
-  status: "active" | "completed";
-  createdAt: number;
-  updatedAt: number;
-}>;
-
-/**
- * The unit of state-based sync: the server's current snapshot of one
- * aggregate, stamped with the monotonically increasing `seq` at which it
- * was last written. `snapshot === null` is a tombstone.
- */
-export type SyncChange = Readonly<{
-  seq: number;
-  aggregateId: string;
-  snapshot: TodoSnapshot | null;
-}>;
+export type { SyncChange, TodoSnapshot } from "./change";
+export { SYNC_PROTOCOL_VERSION } from "./wire";
 
 /**
  * Per-event verdict from `POST /sync/push`. `retryable` covers "not yet"
@@ -61,23 +37,81 @@ export type PushOutcome =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "outdated" };
 
+export type PullArgs = Readonly<{
+  /** Highest `seq` this replica has applied; `0` asks for a full snapshot. */
+  since: number;
+  limit?: number;
+}>;
+
+/**
+ * One page of `GET /sync/pull`. `gone` means the server has pruned
+ * tombstones newer than `since`, so the replica can no longer catch up
+ * incrementally and must bootstrap again.
+ */
+export type PullOutcome =
+  | {
+      readonly kind: "ok";
+      readonly changes: readonly SyncChange[];
+      readonly cursor: number;
+      readonly hasMore: boolean;
+    }
+  | { readonly kind: "gone" }
+  | { readonly kind: "unreachable"; readonly cause: unknown }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "outdated" };
+
+export type SubscribeHandlers = Readonly<{
+  /**
+   * The server registered this connection. Every commit from now on
+   * reaches `onChange`; anything earlier has to be pulled.
+   */
+  onReady: () => void;
+  onChange: (change: SyncChange) => void;
+  /** The connection dropped, or never opened. Called at most once. */
+  onClose: () => void;
+}>;
+
+export type SyncSubscription = Readonly<{
+  close(): void;
+}>;
+
 /**
  * Client-side port to the sync server. Implementations translate
- * transport failures into `PushOutcome` variants and never throw; the
+ * transport failures into the outcome variants and never throw; the
  * relay treats a thrown gateway as `unreachable`.
  */
 export interface SyncGateway {
   push(events: readonly DomainEvent[]): Promise<PushOutcome>;
+  pull(args: PullArgs): Promise<PullOutcome>;
+  subscribe(handlers: SubscribeHandlers): SyncSubscription;
 }
 
 /**
- * Stand-in for a deployment without a sync server. Every push is
- * `unreachable`, so the outbox accumulates (never failing, never
- * quarantining) and the status indicator reads offline.
+ * Stand-in for a deployment without a sync server. Every push and pull
+ * is `unreachable` and a subscription closes immediately, so the outbox
+ * accumulates (never failing, never quarantining) and the status
+ * indicator reads offline.
  */
 export const UnreachableSyncGateway: SyncGateway = {
   push: async () => ({
     kind: "unreachable",
     cause: new Error("No sync server is configured"),
   }),
+  pull: async () => ({
+    kind: "unreachable",
+    cause: new Error("No sync server is configured"),
+  }),
+  subscribe: (handlers) => {
+    let closed = false;
+    queueMicrotask(() => {
+      if (closed) return;
+      closed = true;
+      handlers.onClose();
+    });
+    return {
+      close: () => {
+        closed = true;
+      },
+    };
+  },
 };

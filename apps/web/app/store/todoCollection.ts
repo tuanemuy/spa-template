@@ -32,6 +32,8 @@ export type TodoStore = Readonly<{
   confirm: (todos: readonly TodoView[]) => void;
   confirmDeleted: (ids: readonly string[]) => void;
   refresh: (ids: readonly string[]) => Promise<void>;
+  /** Re-hydrates everything; what a bootstrap (full snapshot) is followed by. */
+  reload: () => Promise<void>;
 }>;
 
 export type TodoStoreDeps = Pick<BrowserContainer, "todoRepository">;
@@ -117,6 +119,18 @@ export function createTodoStore(deps: TodoStoreDeps): TodoStore {
         }),
         false,
       );
+    },
+    reload: async () => {
+      const todos = await deps.todoRepository.findAll();
+      const next = new Set<string>(todos.map((todo) => todo.id));
+      const writes: Parameters<SyncWriter["write"]>[0][] = [];
+      for (const key of collection.keys()) {
+        if (!next.has(key)) writes.push({ type: "delete", key });
+      }
+      for (const todo of todos) {
+        writes.push({ type: "update", value: toTodoView(todo) });
+      }
+      publish(writes, false);
     },
   };
 }

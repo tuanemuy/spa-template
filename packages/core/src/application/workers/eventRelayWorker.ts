@@ -68,7 +68,8 @@ export type FinalizedBatch<TDetail> = Readonly<{
   permanent: readonly PermanentFailure<TDetail>[];
 }>;
 
-type AllDomainEvents = TodoEvent;
+/** Every event type the template knows how to decode. */
+export type AllDomainEvents = TodoEvent;
 
 export type DefaultEventDecoderRegistry = {
   readonly [K in AllDomainEvents["type"]]: EventDecoder<
@@ -147,16 +148,23 @@ const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1h ceiling
 const defaultBackoffMs = (attempts: number): number =>
   Math.min(2 ** Math.max(attempts - 1, 0) * 30_000, MAX_BACKOFF_MS);
 
-function decodeEntry(
+/**
+ * Decodes an at-rest outbox row into a typed domain event. Throws on an
+ * unknown type or a payload the decoder rejects; callers decide whether
+ * that is a per-row failure (the relay) or a row to skip (a rebase).
+ */
+export function decodeOutboxEntry(
   entry: OutboxEntry,
-  registry: EventDecoderRegistry,
-): DomainEvent {
+  registry: EventDecoderRegistry = defaultEventDecoderRegistry,
+): AllDomainEvents {
   // `entry.type` is `string` from the at-rest row; the typed registry is
   // keyed on `AllDomainEvents["type"]`. Cast at this single lookup point so
   // unknown row types fall through to the per-row failure path instead of
   // breaking the strict caller-facing type fence.
   const decoder = (
-    registry as Readonly<Record<string, EventDecoder<DomainEvent> | undefined>>
+    registry as Readonly<
+      Record<string, EventDecoder<AllDomainEvents> | undefined>
+    >
   )[entry.type];
   if (!decoder) {
     throw new Error(`No decoder registered for event type "${entry.type}"`);
@@ -272,7 +280,7 @@ async function processOutboxBatch<TDetail>(
   const decoded: DecodedRow[] = [];
   for (const entry of entries) {
     try {
-      const event = decodeEntry(entry, registry);
+      const event = decodeOutboxEntry(entry, registry);
       decoded.push({ id: event.id, entry, event });
     } catch (error) {
       logger.error(

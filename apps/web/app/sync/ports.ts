@@ -30,6 +30,7 @@ export const syncStateSchema = z.enum([
  * | `kick`    | tab that committed a mutation   | leader runs a relay tick                         |
  * | `status`  | leader, after each tick         | update the sync indicator                        |
  * | `handoff` | tab that just became visible    | a hidden leader releases the lock after its tick |
+ * | `resync`  | leader, after a bootstrap       | re-hydrate the whole read model                  |
  *
  * Messages cross a trust boundary between tabs of the same origin, so
  * they are validated with `tabMessageSchema` on receipt.
@@ -47,6 +48,7 @@ export const tabMessageSchema = z.discriminatedUnion("type", [
     quarantined: z.number().int().nonnegative(),
   }),
   z.object({ type: z.literal("handoff") }),
+  z.object({ type: z.literal("resync") }),
 ]);
 
 export type TabMessage = z.infer<typeof tabMessageSchema>;

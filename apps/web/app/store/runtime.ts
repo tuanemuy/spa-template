@@ -5,12 +5,18 @@ import {
 import type { BrowserContainer } from "@repo/core/application/di/types";
 import type { Logger } from "@repo/core/application/ports/logger";
 import type { RelayTrigger } from "@repo/core/application/ports/relayTrigger";
+import { bootstrap } from "@repo/core/application/sync/bootstrap";
 import {
   type SyncGateway,
   UnreachableSyncGateway,
 } from "@repo/core/application/sync/gateway";
 import { createBroadcastTabChannel } from "@/sync/broadcastTabChannel";
-import type { LeaderLock, TabChannel, Visibility } from "@/sync/ports";
+import type {
+  LeaderLock,
+  SyncState,
+  TabChannel,
+  Visibility,
+} from "@/sync/ports";
 import { createRelayRunner, type RelayRunner } from "@/sync/relayRunner";
 import {
   createSyncStatusStore,
@@ -64,17 +70,19 @@ export type BootstrapRuntimeOptions = Readonly<{
 
 /**
  * Startup, steps 2–7 of the sequence in `docs/architecture_spa.md`: open
- * the workspace database, wire the container, create the read model that
- * hydrates from it, then join the tab channel and queue for leadership.
- * Nothing here touches the network; the leader's first relay tick is the
- * first request, and with no sync server configured it never leaves the
- * browser.
+ * the workspace database, wire the container, pull the initial snapshot
+ * if this replica has never synced (a cursor means "we have something to
+ * show" and skips the network entirely), create the read model that
+ * hydrates from the local store, then join the tab channel and queue for
+ * leadership. A first start that cannot reach the server proceeds with
+ * an empty store; the leader bootstraps once the server is reachable.
  */
 export async function bootstrapRuntime(
   options: BootstrapRuntimeOptions = {},
 ): Promise<AppRuntime> {
   requestPersistentStorage();
   const workspaceId = options.workspaceId ?? DEFAULT_WORKSPACE_ID;
+  const gateway = options.gateway ?? UnreachableSyncGateway;
 
   // The unit of work kicks the relay after every commit; the runner that
   // receives the kick is created after the container it belongs to.
@@ -91,19 +99,25 @@ export async function bootstrapRuntime(
   });
   const { container } = browser;
 
+  const status = createSyncStatusStore();
+  if ((await container.syncMetaRepository.getCursor()) === null) {
+    const outcome = await bootstrap(container, gateway);
+    status.set({ state: initialState(outcome.kind) });
+  }
+
   const channel = options.channel ?? createBroadcastTabChannel(workspaceId);
   const lock = options.lock ?? createWebLocksLeaderLock(workspaceId);
-  const status = createSyncStatusStore();
   const todos = createTodoStore(container);
 
   const runner = createRelayRunner({
     container,
-    gateway: options.gateway ?? UnreachableSyncGateway,
+    gateway,
     lock,
     channel,
     status,
     visibility: options.visibility ?? documentVisibility,
     onRemoteChanged: todos.refresh,
+    onResync: todos.reload,
     ...(options.pollIntervalMs !== undefined
       ? { pollIntervalMs: options.pollIntervalMs }
       : {}),
@@ -162,6 +176,20 @@ export async function bootstrapRuntime(
       browser.close();
     },
   };
+}
+
+function initialState(
+  outcome: "done" | "unreachable" | "unauthorized" | "outdated",
+): SyncState {
+  switch (outcome) {
+    case "done":
+      return "online";
+    case "unreachable":
+      return "offline";
+    case "unauthorized":
+    case "outdated":
+      return outcome;
+  }
 }
 
 function documentVisibility(): Visibility {

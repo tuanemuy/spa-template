@@ -1,0 +1,30 @@
+{
+  "name": "@repo/sync-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "dev": "tsx watch --clear-screen=false src/main.ts",
+    "start": "tsx src/main.ts",
+    "db:migrate": "tsx src/migrate.ts",
+    "typecheck": "tsgo"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.1",
+    "@libsql/client": "^0.17.3",
+    "@repo/core": "workspace:*",
+    "hono": "^4.13.5",
+    "ws": "^8.21.3",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.7.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.23.13",
+    "vitest": "^4.1.6"
+  }
+}

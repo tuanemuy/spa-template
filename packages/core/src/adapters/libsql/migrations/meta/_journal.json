@@ -15,6 +15,13 @@
       "when": 1788321764116,
       "tag": "0001_tiresome_celestials",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1788354824848,
+      "tag": "0002_smooth_anthem",
+      "breakpoints": true
     }
   ]
 }

@@ -22,6 +22,7 @@
     "@tailwindcss/vite": "^4.3.0",
     "@tanstack/react-router-devtools": "^1.166.13",
     "@tanstack/router-plugin": "^1.168.35",
+    "@repo/sync-server": "workspace:*",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^25.7.0",
     "@types/react": "^19.2.14",

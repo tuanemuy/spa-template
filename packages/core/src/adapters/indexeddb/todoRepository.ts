@@ -65,24 +65,46 @@ function toTodo(row: LiveTodoRow, idGenerator: IdGenerator): Todo {
   }
 }
 
-function toState(row: TodoStateRow, idGenerator: IdGenerator): TodoState {
+/** Row → domain state, tombstones included. */
+export function rowToTodoState(
+  row: TodoStateRow,
+  idGenerator: IdGenerator,
+): TodoState {
   if (row.status !== "deleted") return toTodo(row, idGenerator);
   assertValidId(row.id, idGenerator);
   return TodoState.tombstone(TodoId.create(row.id), new Date(row.deletedAt));
 }
 
-function toRow(todo: Todo): LiveTodoRow {
+/**
+ * Domain state → row. `syncSeq` is carried separately because the
+ * domain does not know about it; pass the row's previous value to keep
+ * it, or the server's `seq` when applying a change.
+ */
+export function todoStateToRow(
+  state: TodoState,
+  syncSeq: number | undefined,
+): TodoStateRow {
+  const stamp = syncSeq !== undefined ? { syncSeq } : {};
+  if (TodoState.isTombstone(state)) {
+    return {
+      id: state.id,
+      status: "deleted",
+      deletedAt: state.deletedAt.getTime(),
+      ...stamp,
+    };
+  }
   return {
-    id: todo.id,
-    status: todo.status,
-    title: todo.title,
-    version: todo.version,
-    createdAt: todo.createdAt.getTime(),
-    updatedAt: todo.updatedAt.getTime(),
+    id: state.id,
+    status: state.status,
+    title: state.title,
+    version: state.version,
+    createdAt: state.createdAt.getTime(),
+    updatedAt: state.updatedAt.getTime(),
+    ...stamp,
   };
 }
 
-function parseTodoState(raw: unknown): TodoStateRow {
+export function parseTodoStateRow(raw: unknown): TodoStateRow {
   return parseRow((r) => todoStateRowSchema.safeParse(r), raw, "todo row");
 }
 
@@ -96,7 +118,7 @@ function byIdDesc(a: Todo, b: Todo): number {
 function liveTodos(rows: readonly unknown[], idGenerator: IdGenerator): Todo[] {
   const todos: Todo[] = [];
   for (const raw of rows) {
-    const row = parseTodoState(raw);
+    const row = parseTodoStateRow(raw);
     if (row.status === "deleted") continue;
     todos.push(toTodo(row, idGenerator));
   }
@@ -115,7 +137,9 @@ function liveTodos(rows: readonly unknown[], idGenerator: IdGenerator): Todo[] {
  * with respect to other tabs as well.
  *
  * Deletion writes a tombstone in place of the row (see
- * `domain/todo/applyEvent.ts`); reads treat a tombstone as absent.
+ * `domain/todo/applyEvent.ts`); reads treat a tombstone as absent. The
+ * row's `syncSeq` survives every write here — it belongs to the sync
+ * layer, which is the only thing that moves it.
  */
 export class IndexedDbTodoRepository implements TodoRepository {
   constructor(
@@ -128,7 +152,7 @@ export class IndexedDbTodoRepository implements TodoRepository {
     return mapIdbError("Failed to find todo", async () => {
       const raw = await this.store.get(id);
       if (raw === undefined) return null;
-      const row = parseTodoState(raw);
+      const row = parseTodoStateRow(raw);
       if (row.status === "deleted") return null;
       return {
         entity: toTodo(row, this.idGenerator),
@@ -145,25 +169,30 @@ export class IndexedDbTodoRepository implements TodoRepository {
 
   insert(todo: Todo): Promise<void> {
     return mapIdbError("Failed to insert todo", async () => {
-      await this.store.add(toRow(todo));
+      await this.store.add(todoStateToRow(todo, undefined));
     });
   }
 
   save(todo: Todo, expectedVersion: ExpectedVersion<Todo>): Promise<void> {
     return mapIdbError("Failed to save todo", async () => {
-      await this.assertVersion(todo.id, expectedVersion, "saving");
-      await this.store.put(toRow(todo));
+      const current = await this.assertVersion(
+        todo.id,
+        expectedVersion,
+        "saving",
+      );
+      await this.store.put(todoStateToRow(todo, current.syncSeq));
     });
   }
 
   delete(id: TodoId, expectedVersion: ExpectedVersion<Todo>): Promise<void> {
     return mapIdbError("Failed to delete todo", async () => {
-      await this.assertVersion(id, expectedVersion, "deleting");
-      await this.store.put({
-        id,
-        status: "deleted",
-        deletedAt: this.clock.now().getTime(),
-      });
+      const current = await this.assertVersion(id, expectedVersion, "deleting");
+      await this.store.put(
+        todoStateToRow(
+          TodoState.tombstone(id, this.clock.now()),
+          current.syncSeq,
+        ),
+      );
     });
   }
 
@@ -171,17 +200,20 @@ export class IndexedDbTodoRepository implements TodoRepository {
     id: TodoId,
     expectedVersion: ExpectedVersion<Todo>,
     verb: "saving" | "deleting",
-  ): Promise<void> {
+  ): Promise<LiveTodoRow> {
     const raw = await this.store.get(id);
-    const row = raw === undefined ? undefined : parseTodoState(raw);
-    const current =
-      row === undefined || row.status === "deleted" ? null : row.version;
-    if (current !== (expectedVersion as number)) {
+    const row = raw === undefined ? undefined : parseTodoStateRow(raw);
+    if (
+      row === undefined ||
+      row.status === "deleted" ||
+      row.version !== (expectedVersion as number)
+    ) {
       throw new ConflictError(
         "OPTIMISTIC_LOCK_FAILURE",
         `Optimistic lock failure while ${verb} todo ${id}: expected version ${expectedVersion}`,
       );
     }
+    return row;
   }
 }
 
@@ -207,7 +239,7 @@ export function createTodoReader(
         for (const id of ids) {
           const raw = await tx.store.get(id);
           if (raw === undefined) continue;
-          states.push(toState(parseTodoState(raw), idGenerator));
+          states.push(rowToTodoState(parseTodoStateRow(raw), idGenerator));
         }
         await tx.done;
         return states;

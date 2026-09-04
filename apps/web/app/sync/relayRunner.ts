@@ -1,4 +1,9 @@
-import type { RelayContainer } from "@repo/core/application/di/types";
+import type {
+  RelayContainer,
+  ReplicaContainer,
+} from "@repo/core/application/di/types";
+import { applyRemoteChange } from "@repo/core/application/sync/applyRemoteChange";
+import { createDownlink } from "@repo/core/application/sync/downlink";
 import type {
   SyncChange,
   SyncGateway,
@@ -25,18 +30,16 @@ import type {
 import type { SyncStatusStore } from "./statusStore";
 
 export type RelayRunnerDeps = Readonly<{
-  container: RelayContainer;
+  container: RelayContainer & ReplicaContainer;
   gateway: SyncGateway;
   lock: LeaderLock;
   channel: TabChannel;
   status: SyncStatusStore;
   visibility: () => Visibility;
-  /** Another tab committed these aggregates; re-read them into the read model. */
+  /** These aggregates changed locally (another tab, or the server); re-read them into the read model. */
   onRemoteChanged: (aggregateIds: readonly string[]) => Promise<void>;
-  /** Server-side rejections with the server's snapshot, per finalized batch. */
-  onPermanent?: (
-    permanent: readonly PermanentFailure<SyncChange | null>[],
-  ) => Promise<void>;
+  /** The local store was rebuilt from a server snapshot; re-hydrate everything. */
+  onResync: () => Promise<void>;
   /** How long the leader idles between ticks when nothing kicks it. */
   pollIntervalMs?: number;
   pruneIntervalMs?: number;
@@ -64,12 +67,18 @@ type LoopExit = "stopped" | "handoff" | "halted" | "lost";
  *
  * Every tab subscribes to the `TabChannel` and queues for the
  * `LeaderLock`; only the tab holding the lock runs the relay loop
- * (`processOutboxEvents` → `SyncGateway.push` → `finalize`) and
- * publishes `status`. A tick runs right after acquiring the lock, on
- * every `kick`, and on a fallback poll. `unauthorized` / `outdated`
- * halt the loop and release the lock; a hidden leader that receives a
- * `handoff` finishes its tick, releases, and re-queues behind the
- * visible tab.
+ * (`processOutboxEvents` → `SyncGateway.push` → `finalize`), keeps the
+ * downlink (subscription + catch-up pulls) open, and publishes `status`.
+ * A tick runs right after acquiring the lock, on every `kick`, and on a
+ * fallback poll; while the subscription is down, each tick also pulls.
+ * `unauthorized` / `outdated` halt the loop and release the lock; a
+ * hidden leader that receives a `handoff` finishes its tick, releases,
+ * and re-queues behind the visible tab.
+ *
+ * Changes the server sends back — live commits, catch-up pages, and the
+ * snapshots riding along `rejected` push results — are applied through
+ * `applyRemoteChange` and announced to the other tabs as `changed`, the
+ * same message a local mutation sends.
  *
  * DOM-free by construction (visibility and the channel/lock are ports),
  * so the whole coordination runs under Node with fakes.
@@ -93,11 +102,34 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
   let wake: (() => void) | null = null;
   let lastPrunedAt: number | null = null;
 
+  const onTransport = (state: TransportState): void => {
+    transport = state;
+    if (state === "unauthorized" || state === "outdated") halted = true;
+  };
+
+  const announceChanged = (aggregateIds: readonly string[]): void => {
+    if (aggregateIds.length === 0) return;
+    channel.post({ type: "changed", aggregateIds: [...aggregateIds] });
+    deps.onRemoteChanged(aggregateIds).catch((cause: unknown) => {
+      logger.error("[relay] failed to refresh changed rows", { cause });
+    });
+  };
+
   const dispatch = createRelayDispatcher({
     gateway: deps.gateway,
-    onTransport: (state) => {
-      transport = state;
-      if (state === "unauthorized" || state === "outdated") halted = true;
+    onTransport,
+  });
+
+  const downlink = createDownlink({
+    container,
+    gateway: deps.gateway,
+    onTransport,
+    onApplied: announceChanged,
+    onResync: () => {
+      channel.post({ type: "resync" });
+      deps.onResync().catch((cause: unknown) => {
+        logger.error("[relay] failed to re-hydrate after resync", { cause });
+      });
     },
   });
 
@@ -138,6 +170,28 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
     if (lastPrunedAt !== null && now - lastPrunedAt < pruneIntervalMs) return;
     lastPrunedAt = now;
     await pruneOutbox(container, { retentionMs });
+    const cutoff = new Date(now - retentionMs);
+    await container.replicaUnitOfWorkProvider.run((ctx) =>
+      ctx.pruneSyncedTombstones(cutoff),
+    );
+  }
+
+  // The snapshot that rides along a `rejected` verdict is the server's
+  // view of the aggregate; applying it with the cursor pinned rolls the
+  // optimistic state back without claiming earlier seqs were seen.
+  async function rollBackRejected(
+    permanent: readonly PermanentFailure<SyncChange | null>[],
+  ): Promise<void> {
+    const changed: string[] = [];
+    for (const failure of permanent) {
+      const change = failure.detail;
+      if (change === null) continue;
+      const result = await applyRemoteChange(container, change, {
+        advanceCursor: false,
+      });
+      if (result.kind === "applied") changed.push(change.aggregateId);
+    }
+    announceChanged(changed);
   }
 
   async function tick(): Promise<void> {
@@ -145,9 +199,13 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
       await processOutboxEvents(container, dispatch, {
         onFinalized: async ({ permanent }) => {
           if (permanent.length === 0) return;
-          await deps.onPermanent?.(permanent);
+          await rollBackRejected(permanent);
         },
       });
+      if (!halted && !downlink.isConnected()) {
+        await downlink.connect();
+        if (!halted && !downlink.isConnected()) await downlink.catchUp();
+      }
       await maybePrune(container.clock.now().getTime());
     } catch (cause) {
       logger.error("[relay] tick failed", { cause });
@@ -178,6 +236,7 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
         await waitForWake(pollIntervalMs);
       }
     } finally {
+      downlink.disconnect();
       status.set({ leader: false });
     }
   }
@@ -207,6 +266,11 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
       case "changed":
         deps.onRemoteChanged(message.aggregateIds).catch((cause: unknown) => {
           logger.error("[relay] failed to apply remote change", { cause });
+        });
+        break;
+      case "resync":
+        deps.onResync().catch((cause: unknown) => {
+          logger.error("[relay] failed to re-hydrate after resync", { cause });
         });
         break;
       case "status":

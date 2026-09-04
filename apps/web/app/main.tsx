@@ -1,3 +1,4 @@
+import { createHttpSyncGateway } from "@repo/core/adapters/http/syncGateway";
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -8,6 +9,9 @@ import "./styles/index.css";
 
 async function main(): Promise<void> {
   const runtime = await bootstrapRuntime({
+    // Same origin: Vite proxies `/sync` in development, the sync server
+    // serves `dist/` in production.
+    gateway: createHttpSyncGateway({ origin: window.location.origin }),
     onVersionChange: () => {
       window.alert(
         "別のタブでデータベースが更新または削除されました。このタブを再読み込みしてください。",

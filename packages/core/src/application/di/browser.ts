@@ -4,6 +4,7 @@ import {
   openIndexedDb,
 } from "@repo/core/adapters/indexeddb/client";
 import { IndexedDbOutboxRepository } from "@repo/core/adapters/indexeddb/outboxRepository";
+import { IndexedDbReplicaUnitOfWorkProvider } from "@repo/core/adapters/indexeddb/replicaUnitOfWork";
 import { IndexedDbSyncMetaRepository } from "@repo/core/adapters/indexeddb/syncMetaRepository";
 import { createTodoReader } from "@repo/core/adapters/indexeddb/todoRepository";
 import { IndexedDbUnitOfWorkProvider } from "@repo/core/adapters/indexeddb/unitOfWork";
@@ -68,6 +69,10 @@ export async function createBrowserContainer(
     outboxRepository: new IndexedDbOutboxRepository(db, clock, idGenerator),
     todoRepository: createTodoReader(db, idGenerator),
     syncMetaRepository: new IndexedDbSyncMetaRepository(db),
+    replicaUnitOfWorkProvider: new IndexedDbReplicaUnitOfWorkProvider(
+      db,
+      idGenerator,
+    ),
   };
 
   return {

@@ -3,7 +3,11 @@ import { type TodoEvent, TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it, vi } from "vitest";
 import { FakeIdGenerator } from "../../__tests__/fakes";
-import type { PushOutcome, SyncGateway } from "../gateway";
+import {
+  type PushOutcome,
+  type SyncGateway,
+  UnreachableSyncGateway,
+} from "../gateway";
 import { createRelayDispatcher } from "../relayDispatcher";
 
 const ids = new FakeIdGenerator();
@@ -22,6 +26,7 @@ const [created, toggled, renamed, deleted] = events;
 if (!created || !toggled || !renamed || !deleted) throw new Error("fixture");
 
 const gatewayReturning = (outcome: PushOutcome): SyncGateway => ({
+  ...UnreachableSyncGateway,
   push: vi.fn(async () => outcome),
 });
 
@@ -88,6 +93,7 @@ describe("createRelayDispatcher", () => {
     const onTransport = vi.fn();
     const dispatch = createRelayDispatcher({
       gateway: {
+        ...UnreachableSyncGateway,
         push: async () => {
           throw new TypeError("Failed to fetch");
         },

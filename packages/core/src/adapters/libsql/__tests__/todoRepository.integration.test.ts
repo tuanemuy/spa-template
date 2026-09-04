@@ -127,7 +127,7 @@ describe("LibsqlTodoRepository (integration)", () => {
     expect(rows[0]?.version).toBe(1);
   });
 
-  it("delete removes the row when the captured version still matches", async () => {
+  it("delete leaves a tombstone when the captured version still matches", async () => {
     const c = await openContainer();
     const { entity: active } = make("delete-ok");
     await c.unitOfWorkProvider.run(async ({ todoRepository }) => {
@@ -142,8 +142,15 @@ describe("LibsqlTodoRepository (integration)", () => {
       await todoRepository.delete(found.entity.id, found.expectedVersion);
     });
 
+    // Deletion is a tombstone: the row stays for the sync layer, reads
+    // treat it as absent.
     const rows = await c.db.select().from(schema.todos);
-    expect(rows).toHaveLength(0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.deletedAt).not.toBeNull();
+    const after = await c.unitOfWorkProvider.run(async ({ todoRepository }) =>
+      todoRepository.findById(active.id),
+    );
+    expect(after).toBeNull();
   });
 
   it("delete raises ConflictError on a forged stale expectedVersion", async () => {

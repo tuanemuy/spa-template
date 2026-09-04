@@ -8,7 +8,10 @@
     "pnpm": "11.1.2"
   },
   "scripts": {
-    "dev": "pnpm --filter @repo/web dev",
+    "dev": "pnpm -r --parallel dev",
+    "dev:web": "pnpm --filter @repo/web dev",
+    "dev:sync": "pnpm --filter @repo/sync-server dev",
+    "start": "pnpm --filter @repo/sync-server start",
     "build": "pnpm --filter @repo/web build",
     "preview": "pnpm --filter @repo/web preview",
     "typecheck": "tsgo && pnpm -r typecheck",
@@ -19,7 +22,8 @@
     "test": "pnpm test:unit && pnpm test:integration",
     "test:unit": "vitest run",
     "test:integration": "pnpm db:generate && vitest run --config vitest.config.integration.ts",
-    "db:generate": "pnpm --filter @repo/core db:generate"
+    "db:generate": "pnpm --filter @repo/core db:generate",
+    "db:migrate": "pnpm --filter @repo/sync-server db:migrate"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.15",

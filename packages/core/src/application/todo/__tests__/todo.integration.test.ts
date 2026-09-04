@@ -97,7 +97,8 @@ describe("concurrent deleteTodo", () => {
     }
 
     const rows = await container.db.select().from(schema.todos);
-    expect(rows).toHaveLength(0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.deletedAt).not.toBeNull();
   });
 });
 

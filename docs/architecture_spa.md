@@ -283,7 +283,7 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - 2 タブ間の伝播は `apps/web/app/store/__tests__/tabPropagation.test.ts` で固定した。`bootstrapRuntime` を 2 つ起こし、fake の bus / lock で繋いで add / rename / toggle / delete と quarantine の requeue / discard、ログアウトの拒否を確認する。relay runner 単体は `apps/web/app/sync/__tests__/relayRunner.test.ts`。
 - 同期済み tombstone の prune は `syncSeq` を持たないため Phase 4 に送った。
 
-### Phase 4: 同期サーバー
+### Phase 4: 同期サーバー（完了）
 
 `apps/sync-server` を作り、tombstone・`sync_seq`・`processed_events` を libSQL schema に足して push / pull / ws・静的配信・Vite のプロキシを実装する。`applyPushedEvent`・`relayDispatcher`・HTTP 版 `SyncGateway`・`bootstrap`・`applyRemoteChange`・`X-Sync-Protocol` を実装し、2 タブ・2 ブラウザで変更が伝播することを確認する。
 
@@ -300,6 +300,21 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - 初回起動がオフラインでも操作でき、後の bootstrap で pending が再適用されること
 - `410` からの bootstrap やり直しで outbox が保持されること
 - 並行 push の `ConflictError` が `retryable` になること
+
+実装時の補足:
+
+- port は 2 つ足した。サーバー側は `application/ports/syncStore.ts` の `SyncStore`（`apply(fn)` が単一ライターのトランザクション、`findChange` / `pull` / `pruneTombstones` / `pruneProcessedEvents`）、クライアント側は `application/ports/replicaUnitOfWork.ts` の `ReplicaUnitOfWorkProvider`（`todos` + `outbox` + `meta` にまたがる 1 つの IDB `readwrite` トランザクション。OCC なし）。コンテナは `ReplicaContainer`（`BrowserContainer` に合成）と `SyncServerContainer`（`di/syncServer.ts`）。
+- `application/sync/` は `change.ts`（`SyncChange` / `TodoSnapshot` と変換）、`wire.ts`（envelope / push / pull / ws フレームの zod schema、`SYNC_PROTOCOL_VERSION`、`toWireEvent`）、`applyPushedEvent.ts`（`decodePushedEvent` と、直列化して commit 直後に `onCommitted` を呼ぶ `createPushApplier`）、`applyRemoteChange.ts`（`rebaseAggregate` / `foldPending` を `bootstrap` と共有）、`downlink.ts`（subscribe → `ready` → pull → バッファ排出。`gone` と cursor 無しは `bootstrap`）。relay runner がリーダー取得時に `connect`、解放時に `disconnect`、切断中は tick ごとに `catchUp` する。
+- `SyncGateway` に `pull` と `subscribe` を足した。HTTP 実装は `adapters/http/syncGateway.ts`（`fetch` と `WebSocket` を注入可能）。`400` は「この build が作った envelope を拒否された」なので全 event を `retryable` として返し、outbox の再試行予算で quarantine に落とす。無限に黙って再送しない。
+- WebSocket は `@hono/node-server` 2.x 内蔵の `upgradeWebSocket` + `ws`。ブラウザは upgrade にヘッダを付けられないので `/sync/ws?protocol=<N>` で版を渡す。サーバーは hub に登録してから `{ type: "ready" }` を送り、クライアントは `ready` を受けてから `pull` する（`onOpen` は 101 応答より後に走るため、`open` だけでは登録完了を保証できない）。配信は `createPushApplier` の直列区間内で commit 直後に行うので、並行 push でも `seq` 順が崩れない。
+- `applyTodoEvent` の `now` にはサーバー・クライアントとも `event.occurredAt` を渡す。サーバーの適用結果とクライアントのリベース結果（`updatedAt` まで）が一致し、echo で行が揺れない。
+- クライアントは `change.seq < row.syncSeq` のときだけ無視する（等しければ再適用）。`rejected` のロールバックはサーバーの現在値（すでに適用済みの `seq`）を quarantine 後に畳み直す操作なので、等号で弾くと巻き戻らない。
+- libSQL の `todos` に `deleted_at` / `sync_seq` を足し（migration `0002`）、`sync_state` テーブルに `seq`（最後に採番した値。tombstone の prune で `MAX(sync_seq)` が下がっても再利用しないため）と `pruned_seq`（prune 済み tombstone の最大 `seq`。`0 < since < pruned_seq` の pull が `410`）を持つ。`LibsqlTodoRepository.delete` も tombstone 書き込みに変えた。usecase 経路で書かれた行は `sync_seq = 0` のまま `pull` に現れない。
+- IDB の行に `syncSeq` を optional で足した（DB version は据え置き。無い行は未同期）。`IndexedDbTodoRepository` の `save` / `delete` は既存の `syncSeq` を引き継ぐ。同期済み tombstone の prune は `ReplicaUnitOfWorkContext.pruneSyncedTombstones`（`syncSeq` あり・未処理 outbox 行なし・retention 超過）で、リーダーの prune tick に載せた。quarantine 行はユーザーが再試行 / 破棄を選ぶまで prune しない。
+- 起動時の bootstrap は `bootstrapRuntime` が `meta.cursor` 無しのときだけ実行し、結果を初期 status にする。`401` はログイン画面が無いので status を `unauthorized` にして空ストアで続行する。bootstrap 後は `TabMessage` の `resync` で全タブが `TodoStore.reload()` する。
+- `apps/sync-server` は `src/app.ts`（`createSyncApp`。`upgradeWebSocket` と `staticRoot` を注入）、`changeHub.ts`、`env.ts`（`PORT` / `HOSTNAME` / `DATABASE_URL` / `STATIC_ROOT` / `SYNC_RETENTION_MS` / `SYNC_PRUNE_INTERVAL_MS`）、`database.ts`（PRAGMA + migration）、`main.ts`（prune タイマー、SIGTERM）。`testing/` の `createTestSyncServer`（temp-file libSQL + `app.request`）と `createInProcessSyncGateway`（`app.request` + hub 直結）を `apps/web` の E2E から使う。migration の適用は `adapters/libsql/migrate.ts` の `runMigrations`。
+- `pnpm dev` は web と sync-server を並列に起動する（`dev:web` / `dev:sync` で個別）。Vite は `/sync` を `SYNC_SERVER_URL`（既定 `http://localhost:3001`）へ ws 込みでプロキシする。本番は `pnpm build` 後に `STATIC_ROOT=../web/dist pnpm start`。
+- テストの対応: 可換 / LWW / delete 優先と同一バッチ順序は `application/sync/__tests__/applyPushedEvent.integration.test.ts`、`ConflictError → retryable` は同 `applyPushedEvent.test.ts`、`seq < syncSeq` の無視・echo で pending が残ること・ロールバックで cursor が進まないことは `applyRemoteChange.integration.test.ts`、オフライン初回起動と `410` からのやり直しで outbox が残ることは `bootstrap.integration.test.ts` / `downlink.integration.test.ts`、ws 先行購読のバッファは `downlink.integration.test.ts`、購読者登録と commit の競合は `apps/sync-server/src/__tests__/app.integration.test.ts`、実ソケットと `426` は同 `server.integration.test.ts`、`401` / `426` で relay が止まることは `apps/web/app/sync/__tests__/relayRunner.test.ts`、2 ブラウザ間の伝播・quarantine とロールバック・オフライン後の同期は `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts`。サーバーはクライアントと同じ domain を持つため usecase が通した event を `rejected(business)` にできず、E2E の rejection は gateway 側でサーバーの実 `findChange` を添えて模擬している。
 
 ### Phase 5: 速さのデザイン
 

@@ -71,6 +71,7 @@ async function openTab(
     status,
     visibility: () => current,
     onRemoteChanged,
+    onResync: async () => {},
     pollIntervalMs: 60_000,
   });
   runnerRef = runner;
@@ -102,7 +103,7 @@ function workspace(): string {
 function spyGateway(outcome: PushOutcome): SyncGateway & {
   push: ReturnType<typeof vi.fn>;
 } {
-  return { push: vi.fn(async () => outcome) };
+  return { ...UnreachableSyncGateway, push: vi.fn(async () => outcome) };
 }
 
 describe("createRelayRunner", () => {
@@ -237,6 +238,28 @@ describe("createRelayRunner", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(gateway.push).toHaveBeenCalledTimes(1);
     expect(shared.locks.held).toBe(false);
+  });
+
+  it("halts on outdated: reports the state and releases the lock", async () => {
+    const id = workspace();
+    const gateway = spyGateway({ kind: "outdated" });
+    const shared = {
+      bus: createFakeTabBus(),
+      locks: createFakeLockManager(),
+      gateway,
+    };
+    const a = await openTab(id, shared);
+    await waitFor(() => a.status.get().leader, 2_000, "A to lead");
+
+    await createTodo({
+      container: a.runtime.container,
+      input: { id: a.runtime.container.idGenerator.next(), title: "x" },
+    });
+
+    await waitFor(() => a.status.get().state === "outdated", 2_000, "outdated");
+    await waitFor(() => !a.status.get().leader, 2_000, "A to release");
+    expect(shared.locks.held).toBe(false);
+    expect(gateway.push).toHaveBeenCalledTimes(1);
   });
 
   it("stop() releases the lock and stops listening", async () => {

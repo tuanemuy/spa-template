@@ -44,6 +44,7 @@ export class LibsqlUnitOfWorkProvider implements UnitOfWorkProvider {
       this.db,
       pending,
       this.idGenerator,
+      this.clock,
     );
     const outbox = new LibsqlOutboxRepository(
       this.db,

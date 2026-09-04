@@ -29,7 +29,7 @@ type OutboxWriteStore = IDBPObjectStore<
   "readwrite"
 >;
 
-function parseOutboxRow(raw: unknown): OutboxRow {
+export function parseOutboxRow(raw: unknown): OutboxRow {
   return parseRow((r) => outboxRowSchema.safeParse(r), raw, "outbox row");
 }
 
@@ -41,7 +41,7 @@ function isClaimable(row: OutboxRow, claimCutoff: number): boolean {
   return row.claimedAt === null || row.claimedAt <= claimCutoff;
 }
 
-function isUnprocessed(row: OutboxRow): boolean {
+export function isUnprocessed(row: OutboxRow): boolean {
   return row.processedAt === null;
 }
 
@@ -50,6 +50,27 @@ function isQuarantined(row: OutboxRow): boolean {
 }
 
 const unclaimed = { claimedAt: null, claimedBy: null } as const;
+
+/** Row → port entry, verifying the stored id format on the way out. */
+export function toOutboxEntry(
+  row: OutboxRow,
+  idGenerator: IdGenerator,
+): OutboxEntry {
+  if (!idGenerator.validate(row.id)) {
+    throw new SystemError(
+      SystemErrorCode.DataIntegrityError,
+      `Stored outbox event has malformed id: ${row.id}`,
+    );
+  }
+  return {
+    id: row.id,
+    type: row.type,
+    payload: row.payload,
+    occurredAt: new Date(row.occurredAt),
+    aggregateId: row.aggregateId,
+    attempts: row.attempts,
+  };
+}
 
 /**
  * IndexedDB `OutboxRepository`. UoW mode (`save`) writes through the
@@ -145,22 +166,7 @@ export class IndexedDbOutboxRepository implements OutboxRepository {
       }
       await tx.done;
 
-      return claimed.map((row) => {
-        if (!this.idGenerator.validate(row.id)) {
-          throw new SystemError(
-            SystemErrorCode.DataIntegrityError,
-            `Stored outbox event has malformed id: ${row.id}`,
-          );
-        }
-        return {
-          id: row.id,
-          type: row.type,
-          payload: row.payload,
-          occurredAt: new Date(row.occurredAt),
-          aggregateId: row.aggregateId,
-          attempts: row.attempts,
-        };
-      });
+      return claimed.map((row) => toOutboxEntry(row, this.idGenerator));
     });
   }
 
