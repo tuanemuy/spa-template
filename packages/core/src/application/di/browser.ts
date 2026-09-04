@@ -15,6 +15,7 @@ import { NoopRelayTrigger, type RelayTrigger } from "../ports/relayTrigger";
 import type { BrowserContainer } from "./types";
 
 export type CreateBrowserContainerOptions = Readonly<{
+  userId: string;
   workspaceId: string;
   /** See `openIndexedDb` — fired after the connection was closed. */
   onVersionChange?: () => void;
@@ -50,6 +51,7 @@ export async function createBrowserContainer(
   const relayTrigger = options.relayTrigger ?? NoopRelayTrigger;
 
   const db = await openIndexedDb({
+    userId: options.userId,
     workspaceId: options.workspaceId,
     ...(options.onVersionChange !== undefined
       ? { onVersionChange: options.onVersionChange }
@@ -81,7 +83,7 @@ export async function createBrowserContainer(
     close: () => db.close(),
     destroy: async () => {
       db.close();
-      await deleteIndexedDb(options.workspaceId);
+      await deleteIndexedDb(options.userId, options.workspaceId);
     },
   };
 }

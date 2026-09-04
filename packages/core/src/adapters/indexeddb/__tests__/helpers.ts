@@ -21,15 +21,17 @@ export type TestContainer = Readonly<{
   close: () => Promise<void>;
 }>;
 
+const USER = "test-user";
 let sequence = 0;
 
 export async function createTestContainer(
-  options: Omit<CreateBrowserContainerOptions, "workspaceId"> = {},
+  options: Omit<CreateBrowserContainerOptions, "userId" | "workspaceId"> = {},
 ): Promise<TestContainer> {
   sequence += 1;
   const workspaceId = `test-${process.pid}-${Date.now()}-${sequence}`;
   const runtime: BrowserRuntime = await createBrowserContainer({
     ...options,
+    userId: USER,
     workspaceId,
   });
   return {
@@ -37,7 +39,7 @@ export async function createTestContainer(
     db: runtime.db,
     close: async () => {
       runtime.close();
-      await deleteDB(databaseName(workspaceId));
+      await deleteDB(databaseName(USER, workspaceId));
     },
   };
 }
@@ -47,7 +49,7 @@ export async function createTestContainer(
  * its database afterwards.
  */
 export function setupTestContainer(
-  options: Omit<CreateBrowserContainerOptions, "workspaceId"> = {},
+  options: Omit<CreateBrowserContainerOptions, "userId" | "workspaceId"> = {},
 ): () => TestContainer {
   let current: TestContainer | null = null;
   beforeEach(async () => {

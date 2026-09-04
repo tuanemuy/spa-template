@@ -32,6 +32,7 @@ type Tab = Readonly<{
   setVisibility: (v: Visibility) => void;
 }>;
 
+const USER = "relay-user";
 let sequence = 0;
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -55,6 +56,7 @@ async function openTab(
   let runnerRef: RelayRunner | null = null;
   const relayTrigger: RelayTrigger = { kick: () => runnerRef?.kick() };
   const runtime = await createBrowserContainer({
+    userId: USER,
     workspaceId,
     relayTrigger,
     logger: silentLogger,
@@ -96,7 +98,7 @@ async function openTab(
 function workspace(): string {
   sequence += 1;
   const id = `relay-test-${Date.now()}-${sequence}`;
-  cleanups.push(() => deleteIndexedDb(id));
+  cleanups.push(() => deleteIndexedDb(USER, id));
   return id;
 }
 

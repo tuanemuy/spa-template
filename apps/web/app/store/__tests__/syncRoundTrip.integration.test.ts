@@ -93,6 +93,7 @@ describe("sync round trip through the server", () => {
       },
     };
     const runtime = await bootstrapRuntime({
+      userId: ALICE,
       workspaceId,
       logger: silentLogger,
       gateway,
@@ -103,7 +104,7 @@ describe("sync round trip through the server", () => {
     });
     cleanups.push(async () => {
       await runtime.close();
-      await deleteIndexedDb(workspaceId);
+      await deleteIndexedDb(ALICE, workspaceId);
     });
     await runtime.todos.collection.preload();
     return runtime;

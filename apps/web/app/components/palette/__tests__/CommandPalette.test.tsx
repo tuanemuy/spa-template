@@ -50,6 +50,7 @@ beforeAll(() => {
   Element.prototype.scrollIntoView = () => {};
 });
 
+const USER = "palette-user";
 let sequence = 0;
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -73,6 +74,7 @@ async function setup(): Promise<{
   sequence += 1;
   const workspaceId = `palette-test-${Date.now()}-${sequence}`;
   const runtime = await bootstrapRuntime({
+    userId: USER,
     workspaceId,
     logger: silentLogger,
     channel: NoopTabChannel,
@@ -92,7 +94,7 @@ async function setup(): Promise<{
   await runtime.todos.refresh([ID_A, ID_B]);
   cleanups.push(async () => {
     await runtime.close();
-    await deleteIndexedDb(workspaceId);
+    await deleteIndexedDb(USER, workspaceId);
   });
 
   const ui = createTodoListUi();

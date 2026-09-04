@@ -28,9 +28,12 @@ const ROLE_LABEL: Record<string, string> = {
 };
 
 /**
- * Who is in this workspace, plus invitations. There is no mail transport
- * in the template, so a pending invitation shows the link to hand over;
- * the invitee accepts it at `/invite/<id>` after signing in.
+ * Who is in this workspace, plus invitations. Inviting and removing are
+ * for owners and admins — the server enforces that; hiding the controls
+ * from everyone else only keeps buttons that would fail off the page.
+ * There is no mail transport in the template, so a pending invitation
+ * shows the link to hand over; the invitee accepts it at `/invite/<id>`
+ * after signing in.
  */
 export function MembersPanel() {
   const session = useRequiredSession();
@@ -99,6 +102,11 @@ export function MembersPanel() {
   const inviteUrl = (invitation: Invitation): string =>
     `${window.location.origin}/invite/${invitation.id}`;
 
+  const myRole = members?.find(
+    (member) => member.userId === session.userId,
+  )?.role;
+  const canManage = myRole === "owner" || myRole === "admin";
+
   return (
     <section>
       <h1>メンバー — {session.workspaceName}</h1>
@@ -110,7 +118,9 @@ export function MembersPanel() {
             <li key={member.id}>
               {member.user.name}（{member.user.email}）·{" "}
               {ROLE_LABEL[member.role] ?? member.role}
-              {member.userId !== session.userId && member.role !== "owner" ? (
+              {canManage &&
+              member.userId !== session.userId &&
+              member.role !== "owner" ? (
                 <>
                   {" "}
                   <button
@@ -133,34 +143,38 @@ export function MembersPanel() {
           ))}
         </ul>
       )}
-      <h2>招待する</h2>
-      <form onSubmit={invite}>
-        <label htmlFor={emailId}>メールアドレス</label>
-        <input
-          id={emailId}
-          name="email"
-          type="email"
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          required
-        />
-        <label htmlFor={roleId}>役割</label>
-        <select
-          id={roleId}
-          name="role"
-          value={role}
-          onChange={(event) =>
-            setRole(event.target.value === "admin" ? "admin" : "member")
-          }
-        >
-          <option value="member">メンバー</option>
-          <option value="admin">管理者</option>
-        </select>
-        <button type="submit" disabled={busy || email.trim().length === 0}>
-          招待リンクを発行
-        </button>
-      </form>
-      {invitations.length > 0 ? (
+      {canManage ? (
+        <>
+          <h2>招待する</h2>
+          <form onSubmit={invite}>
+            <label htmlFor={emailId}>メールアドレス</label>
+            <input
+              id={emailId}
+              name="email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              required
+            />
+            <label htmlFor={roleId}>役割</label>
+            <select
+              id={roleId}
+              name="role"
+              value={role}
+              onChange={(event) =>
+                setRole(event.target.value === "admin" ? "admin" : "member")
+              }
+            >
+              <option value="member">メンバー</option>
+              <option value="admin">管理者</option>
+            </select>
+            <button type="submit" disabled={busy || email.trim().length === 0}>
+              招待リンクを発行
+            </button>
+          </form>
+        </>
+      ) : null}
+      {canManage && invitations.length > 0 ? (
         <>
           <h2>保留中の招待</h2>
           <ul>

@@ -6,6 +6,7 @@ import type { SyncChange } from "@repo/core/application/sync/change";
 import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_VERSION,
+  SYNC_USER_HEADER,
   SYNC_WORKSPACE_HEADER,
   type WireEvent,
 } from "@repo/core/application/sync/wire";
@@ -115,15 +116,18 @@ describe("sync app", () => {
     ]);
   });
 
-  it("applies a push and serves it back through pull", async () => {
+  it("applies a push and serves it back through pull, naming the user on both", async () => {
     const id = ids.next();
     const response = await push([created(id, "hello")]);
     expect(response.status).toBe(200);
+    expect(response.headers.get(SYNC_USER_HEADER)).toBe(ALICE);
     expect(await response.json()).toEqual({
       results: [{ kind: "applied", id: expect.any(String) }],
     });
 
-    const page = await (await pull("since=0")).json();
+    const pulled = await pull("since=0");
+    expect(pulled.headers.get(SYNC_USER_HEADER)).toBe(ALICE);
+    const page = await pulled.json();
     expect(page).toEqual({
       changes: [
         {

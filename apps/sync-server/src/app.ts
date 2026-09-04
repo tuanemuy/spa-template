@@ -12,15 +12,17 @@ import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_QUERY,
   SYNC_PROTOCOL_VERSION,
+  SYNC_USER_HEADER,
   SYNC_WORKSPACE_HEADER,
   SYNC_WORKSPACE_QUERY,
   workspaceIdSchema,
 } from "@repo/core/application/sync/wire";
 import { Hono } from "hono";
-import type { UpgradeWebSocket } from "hono/ws";
+import type { UpgradeWebSocket, WSContext } from "hono/ws";
 import {
   AUTH_BASE_PATH,
   type Authenticate,
+  type AuthResult,
   type SocialProviderId,
 } from "./auth";
 import type { ChangeHub } from "./changeHub";
@@ -53,7 +55,19 @@ export type SyncAppDeps = Readonly<{
   upgradeWebSocket: UpgradeWebSocket;
   /** Directory of the built SPA to serve alongside the API; omitted in dev. */
   staticRoot?: string;
+  /**
+   * How often an open `/sync/ws` connection re-runs `authenticate`. The
+   * guards run once, at the upgrade; this is what ends a stream whose
+   * session has since expired or whose membership has since been revoked.
+   */
+  reauthorizeIntervalMs?: number;
 }>;
+
+export const DEFAULT_REAUTHORIZE_INTERVAL_MS = 60_000;
+
+/** Close codes for a socket whose authorisation lapsed mid-stream. */
+const CLOSE_UNAUTHENTICATED = 4401;
+const CLOSE_NOT_A_MEMBER = 4403;
 
 /**
  * The sync server's HTTP surface: Better Auth under `/api/auth`, a small
@@ -65,6 +79,9 @@ export type SyncAppDeps = Readonly<{
  * version (`426`), the workspace it names (`400` when missing), and the
  * caller (`401` without a session, `403` when not a member) — and the
  * handlers then run on the resolved `Actor`, never on the raw session.
+ * Every answer echoes the resolved user (`X-Sync-User`, `userId` on the
+ * socket's `ready` frame) so a replica can tell that the cookie belongs
+ * to someone other than the user its local database belongs to.
  *
  * Validation is layered as the ADR prescribes: the envelope is checked
  * here (`400` refuses the whole request), each event's shape and domain
@@ -73,6 +90,8 @@ export type SyncAppDeps = Readonly<{
  */
 export function createSyncApp(deps: SyncAppDeps): Hono {
   const { container, hub } = deps;
+  const reauthorizeIntervalMs =
+    deps.reauthorizeIntervalMs ?? DEFAULT_REAUTHORIZE_INTERVAL_MS;
   const applier = createPushApplier(container, {
     onCommitted: (committed) => hub.publish(committed),
   });
@@ -111,6 +130,7 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
         return c.json({ error: "NOT_A_MEMBER" }, 403);
       case "actor":
         c.set("actor", result.actor);
+        c.header(SYNC_USER_HEADER, result.actor.userId);
         return next();
     }
   });
@@ -164,10 +184,40 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
   app.get(
     "/sync/ws",
     deps.upgradeWebSocket((c) => {
-      const { workspaceId } = c.get("actor");
+      const { userId, workspaceId } = c.get("actor");
+      const upgrade = c.req.raw;
       let unsubscribe: (() => void) | null = null;
-      const send = (ws: { send(data: string): void }, message: ServerMessage) =>
+      let recheck: ReturnType<typeof setInterval> | null = null;
+      const send = (ws: WSContext, message: ServerMessage) =>
         ws.send(JSON.stringify(message));
+      const teardown = (): void => {
+        unsubscribe?.();
+        unsubscribe = null;
+        if (recheck !== null) clearInterval(recheck);
+        recheck = null;
+      };
+      // The guard's check again, on the upgrade request's own cookie:
+      // re-resolved against the session and membership tables, so an
+      // expired session or a revoked membership ends the stream instead
+      // of outliving its authorisation.
+      const reauthorize = async (ws: WSContext): Promise<void> => {
+        let result: AuthResult;
+        try {
+          result = await deps.authenticate(upgrade, workspaceId);
+        } catch (cause) {
+          container.logger.warn("[sync] websocket reauthorization failed", {
+            cause,
+          });
+          return;
+        }
+        if (result.kind === "actor" && result.actor.userId === userId) return;
+        teardown();
+        if (result.kind === "forbidden") {
+          ws.close(CLOSE_NOT_A_MEMBER, "NOT_A_MEMBER");
+        } else {
+          ws.close(CLOSE_UNAUTHENTICATED, "UNAUTHENTICATED");
+        }
+      };
       return {
         onOpen: (_event, ws) => {
           // Subscribe first, then say so: a client that pulls after
@@ -179,16 +229,16 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
               container.logger.warn("[sync] websocket send failed", { cause });
             }
           });
-          send(ws, { type: "ready" });
+          recheck = setInterval(
+            () => void reauthorize(ws),
+            reauthorizeIntervalMs,
+          );
+          send(ws, { type: "ready", userId });
         },
-        onClose: () => {
-          unsubscribe?.();
-          unsubscribe = null;
-        },
+        onClose: teardown,
         onError: (event) => {
           container.logger.warn("[sync] websocket error", { cause: event });
-          unsubscribe?.();
-          unsubscribe = null;
+          teardown();
         },
       };
     }),

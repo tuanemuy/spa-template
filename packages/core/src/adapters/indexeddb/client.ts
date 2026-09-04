@@ -1,9 +1,15 @@
 import { deleteDB, type IDBPDatabase, openDB } from "idb";
-import { type AppDbSchema, DATABASE_VERSION, databaseName } from "./schema";
+import {
+  type AppDbSchema,
+  DATABASE_VERSION,
+  databaseName,
+  userDatabasePrefix,
+} from "./schema";
 
 export type IndexedDbDatabase = IDBPDatabase<AppDbSchema>;
 
 export type OpenIndexedDbOptions = Readonly<{
+  userId: string;
   workspaceId: string;
   /**
    * Called after this connection has been closed because another tab
@@ -27,7 +33,7 @@ export async function openIndexedDb(
 ): Promise<IndexedDbDatabase> {
   let handle: IndexedDbDatabase | null = null;
   const db = await openDB<AppDbSchema>(
-    databaseName(options.workspaceId),
+    databaseName(options.userId, options.workspaceId),
     DATABASE_VERSION,
     {
       upgrade(upgrading, oldVersion) {
@@ -61,6 +67,25 @@ export async function openIndexedDb(
  * completes once they have yielded. Callers must have checked that the
  * outbox has drained — the rows go with the database.
  */
-export function deleteIndexedDb(workspaceId: string): Promise<void> {
-  return deleteDB(databaseName(workspaceId));
+export function deleteIndexedDb(
+  userId: string,
+  workspaceId: string,
+): Promise<void> {
+  return deleteDB(databaseName(userId, workspaceId));
+}
+
+/**
+ * Workspace ids of every database this user has opened on this browser.
+ * Empty where `indexedDB.databases()` is unavailable — a logout then
+ * removes only the workspace it was called from.
+ */
+export async function listIndexedDbWorkspaces(
+  userId: string,
+): Promise<readonly string[]> {
+  if (typeof indexedDB.databases !== "function") return [];
+  const prefix = userDatabasePrefix(userId);
+  const found = await indexedDB.databases();
+  return found.flatMap(({ name }) =>
+    name?.startsWith(prefix) === true ? [name.slice(prefix.length)] : [],
+  );
 }

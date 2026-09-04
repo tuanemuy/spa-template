@@ -47,7 +47,7 @@ STATIC_ROOT=../web/dist pnpm start         # one process: /sync + static files
 
 The boot sequence (`src/main.ts`): load and validate env → open libSQL, apply PRAGMAs, run migrations (`src/database.ts`) → build the `SyncServerContainer` → build Better Auth (`src/auth.ts`) and the `authenticate` function over the container's membership reader → create the change hub → `createSyncApp` → `serve` with a `ws` WebSocket server → start the prune timer (which also runs once immediately) → register SIGTERM / SIGINT.
 
-Without `BETTER_AUTH_SECRET` Better Auth signs cookies with a development default and warns on every boot; that is fine locally and refused in production. Without any `GITHUB_*` / `GOOGLE_*` pair only email + password sign-in is offered.
+`NODE_ENV=production` is the switch: it makes `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` mandatory in `src/env.ts`, and it is what Better Auth itself keys its safeguards on (rate limiting, refusing the development secret, `Secure` cookies). Locally, without the secret, Better Auth signs cookies with a development default and warns on every boot. Without any `GITHUB_*` / `GOOGLE_*` pair only email + password sign-in is offered.
 
 ## Environment variables
 
@@ -55,6 +55,7 @@ Read from `process.env` only — the server does **not** load `.env` files. Expo
 
 | Variable                   | Required | Default                  | Purpose                                                                                     |
 | -------------------------- | -------- | ------------------------ | ------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                 | no       | `development`            | `production` turns on Better Auth's production safeguards and makes the two `BETTER_AUTH_*` variables below mandatory. `pnpm start` does not set it; your process manager does. |
 | `PORT`                     | no       | `3001`                   | HTTP listener port. Vite's dev proxy targets `SYNC_SERVER_URL` (default `http://localhost:3001`). |
 | `HOSTNAME`                 | no       | `0.0.0.0`                | Bind address.                                                                                |
 | `DATABASE_URL`             | no       | `file:./data/sync.db`    | libSQL URL. `file:` opens an embedded SQLite file; `:memory:` is ephemeral; `libsql://` is remote. |
@@ -64,7 +65,7 @@ Read from `process.env` only — the server does **not** load `.env` files. Expo
 | `SYNC_RETENTION_MS`        | no       | `2592000000` (30 days)   | How long tombstones and `processed_events` rows are kept. See *Retention and pruning*.      |
 | `SYNC_PRUNE_INTERVAL_MS`   | no       | `3600000` (1 hour)       | How often the prune sweep runs.                                                             |
 | `BETTER_AUTH_SECRET`       | in production | (dev default)       | Signs session cookies and OAuth state; at least 32 characters (`openssl rand -base64 32`). |
-| `BETTER_AUTH_URL`          | no       | inferred from the request | The origin browsers use — `http://localhost:3000` behind the Vite proxy, the public URL in production. OAuth callback URLs are built from it. |
+| `BETTER_AUTH_URL`          | in production | inferred from the request | The origin browsers use — `http://localhost:3000` behind the Vite proxy, the public `https://` URL in production. OAuth callback URLs and the `Secure` cookie flag follow it, which is why a TLS-terminating proxy must not leave it to inference. |
 | `TRUSTED_ORIGINS`          | no       | (unset)                  | Extra origins allowed to call `/api/auth/*`, comma-separated. Not needed when app and server share one origin. |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | no | (unset)             | Enables "Sign in with GitHub" when both are set. Callback URL: `<BETTER_AUTH_URL>/api/auth/callback/github`. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | no | (unset)             | Enables "Sign in with Google" when both are set. Callback URL: `<BETTER_AUTH_URL>/api/auth/callback/google`. |
@@ -130,23 +131,27 @@ Every `/sync/*` request passes three guards in order, then runs on the resolved 
 | workspace | `400 MISSING_WORKSPACE` | `X-Sync-Workspace` (query `workspace` on the socket) is absent or malformed |
 | `authenticate` | `401 UNAUTHENTICATED` / `403 NOT_A_MEMBER` | no usable session cookie / the user is not a member of that workspace |
 
-Membership is read from the database on every request rather than trusted from the session, so removing someone from a workspace cuts them off on their next request. The client sends the workspace explicitly instead of relying on Better Auth's `activeOrganizationId`, which keeps two tabs on two workspaces independent.
+Every answer names the user the session resolved to — `X-Sync-User` over HTTP, `userId` on the socket's `ready` frame. The client compares it with the user its local database belongs to and treats a mismatch as `401`: the hint is not a credential, so which account the cookie belongs to is the server's to say.
+
+Membership is read from the database on every request rather than trusted from the session, so removing someone from a workspace cuts them off on their next request. An open `/sync/ws` connection is not a request, so the server re-runs `authenticate` on its upgrade request every `reauthorizeIntervalMs` (60 s by default) and closes the socket with `4401` / `4403` once the session has expired or the membership is gone. The client sends the workspace explicitly instead of relying on Better Auth's `activeOrganizationId`, which keeps two tabs on two workspaces independent.
 
 `GET /api/auth-config` answers `{ socialProviders: ["github", "google"] }` (whatever is configured) so the login page shows the right buttons for the deployment.
 
 **Invitations are not emailed.** The template has no mail transport; `inviteMember` logs `[auth] invitation issued` with the path `/invite/<id>`, and the members page shows the same link for copying. The invitee signs in (or up) with the invited address and accepts at that URL. Wire `sendInvitationEmail` in `src/auth.ts` to a real transport when you have one.
 
+**Until then, the invitation URL plus the invited address is the credential.** Better Auth lets whoever is signed in with the invited email accept, and without a mail transport that email is never verified — anyone who knows both can sign up as the address and join. Hand the link over privately, and turn on `emailAndPassword.requireEmailVerification` (with `sendVerificationEmail`) once mail exists. Sign-up is open; `emailAndPassword.disableSignUp` closes it for deployments that onboard by invitation only.
+
 Everything Better Auth stores lives in the same libSQL file, in tables declared by drizzle in `packages/core/src/adapters/libsql/authSchema.ts`, so `pnpm db:generate` covers them. If you add a Better Auth plugin or a custom field, extend that file to match what `getAuthTables` from `better-auth/db` reports and regenerate.
 
 ## Endpoints
 
-The sync endpoints live under `/sync` and sit behind the three guards above; the session cookie and `X-Sync-Workspace` are implied in every row.
+The sync endpoints live under `/sync` and sit behind the three guards above; the session cookie and `X-Sync-Workspace` are implied in every request, `X-Sync-User` in every answer.
 
 | endpoint | request | response |
 | --- | --- | --- |
 | `POST /sync/push` | `{ events: WireEvent[] }`, at most 500 | `{ results: [{ kind, id, … }] }`, one per event, in request order |
 | `GET /sync/pull?since=<seq>&limit=<n>` | `since` defaults to `0`, `limit` to 200 (max 1000) | `{ changes, cursor, hasMore }` for the caller's workspace, or `410` when `since` predates a pruned tombstone |
-| `GET /sync/ws?protocol=<v>&workspace=<id>` | WebSocket upgrade | `{ type: "ready" }` once registered, then `{ type: "change", change }` per commit in that workspace |
+| `GET /sync/ws?protocol=<v>&workspace=<id>` | WebSocket upgrade | `{ type: "ready", userId }` once registered, then `{ type: "change", change }` per commit in that workspace; closed with `4401` / `4403` once the authorisation lapses |
 | `ALL /api/auth/*` | Better Auth | see Better Auth's reference; the SPA never calls these by hand |
 | `GET /api/auth-config` | — | `{ socialProviders: string[] }` |
 
@@ -240,7 +245,7 @@ SELECT count(*) FROM processed_events;                   -- dedupe table size
 
 ## Known limitations
 
-- **No mail transport.** Invitations are logged and shown as links, not sent; password reset and email verification are not wired. `sendInvitationEmail` in `src/auth.ts` is the seam.
+- **No mail transport.** Invitations are logged and shown as links, not sent; password reset and email verification are not wired, so an invitation is only as private as its link and address (see *Authentication and workspaces*). `sendInvitationEmail` in `src/auth.ts` is the seam.
 - **One `sync_seq`, one `pruned_seq`.** Workspaces partition rows, not the counter, so a replica whose cursor predates a pruned tombstone bootstraps again even when that tombstone belonged to another workspace. Safe, occasionally more work than necessary.
 - **Single process only.** No clustering, no multi-process fan-out. See *Operational constraints*.
 - **Remote (Turso) mode is not exercised.** The client accepts a `libsql://` URL with `DATABASE_AUTH_TOKEN`, but nothing here covers replication or embedded-replica strategy. Treat it as experimental — and note that a remote database does not by itself make the server horizontally scalable, because seq assignment and the change hub stay in-process.

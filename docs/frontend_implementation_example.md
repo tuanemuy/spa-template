@@ -79,8 +79,16 @@ apps/web/
 ```tsx
 const update = createAppUpdateStore({ register: registerSW, reloadPage: () => window.location.reload() });
 
+const session = readSessionHint(); // null → no runtime, public routes only
+
 const runtime = await bootstrapRuntime({
-  gateway: createHttpSyncGateway({ origin: window.location.origin }),
+  userId: session.userId,
+  workspaceId: session.workspaceId,
+  gateway: createHttpSyncGateway({
+    origin: window.location.origin,
+    workspaceId: session.workspaceId,
+    userId: session.userId,
+  }),
   onVersionChange: () => window.alert("別のタブでデータベースが更新または削除されました。…"),
 });
 
@@ -101,14 +109,14 @@ createRoot(document.getElementById("root")!).render(
 `main.tsx` first reads the session hint (`auth/sessionHint.ts`): `{ userId, userName, workspaceId, workspaceName }` in `localStorage`, written by the login flow once a workspace was chosen. No hint → no runtime; the public routes render and the login flow ends by writing one and reloading. A hint → `bootstrapRuntime` (`store/runtime.ts`), the whole startup sequence:
 
 1. request `navigator.storage.persist()` (advisory; a refusal changes nothing),
-2. `createBrowserContainer(workspaceId)` — open `spa-template:<workspaceId>` and wire the `BrowserContainer`,
-3. if `meta.cursor` is absent, `bootstrap(container, gateway)` — pull the full snapshot; `unreachable` just starts with an empty store and status `offline`, `401` / `403` likewise with status `unauthorized` / `forbidden`,
+2. `createBrowserContainer(userId, workspaceId)` — open `spa-template:<userId>:<workspaceId>` and wire the `BrowserContainer`,
+3. if `meta.cursor` is absent, `bootstrap(container, gateway)` — pull the full snapshot; `unreachable` just starts with an empty store and status `offline`, `401` / `403` likewise with status `unauthorized` / `forbidden` (an answer the server gives for another user — `X-Sync-User` — counts as `401`: the cookie is not this database's user),
 4. create the read model, the tab channel, the leader lock and the relay runner,
 5. `runner.start()` — subscribe to the channel and queue for leadership.
 
 **What decides whether the app can paint is the hint and the local data (`meta.cursor`), not a validated session.** A returning user reaches step 5 without touching the network. The session cookie is verified by the first sync request; `401` surfaces as status `unauthorized` and `_authed`'s `SyncGuard` navigates to `/login`, `403` as `forbidden` and to `/workspaces`. The local database is untouched in both cases — signing in again reloads into it.
 
-`AppRuntime` is what the UI sees: `{ container, todos, actions, sync, logout, close }`. It is handed down through `RuntimeProvider` (which accepts `null`) and read with `useRuntime()` under `_authed`, `useOptionalRuntime()` elsewhere. Tests construct one directly with fakes (`bootstrapRuntime({ workspaceId, gateway, lock, channel, visibility })`), which is why every collaborator but the workspace id is an option.
+`AppRuntime` is what the UI sees: `{ container, todos, actions, sync, logout, close }`. It is handed down through `RuntimeProvider` (which accepts `null`) and read with `useRuntime()` under `_authed`, `useOptionalRuntime()` elsewhere. Tests construct one directly with fakes (`bootstrapRuntime({ userId, workspaceId, gateway, lock, channel, visibility })`), which is why every collaborator but the two ids is an option.
 
 ## The read model
 
@@ -307,7 +315,7 @@ export const Route = createFileRoute("/_authed")({
 
 Pages that must talk to the server before a workspace exists (`/workspaces`, `/invite/$id`) wrap their content in `SignedIn`, which asks Better Auth for the session and bounces to `/login` otherwise. Every path out of the login flow ends the same way — `writeSessionHint(...)` then `window.location.assign(...)` — so there is exactly one boot path and the runtime is never created twice in a page.
 
-`validateSearch` is the other transport boundary; use it for any URL parameter a route reads. `/login` and `/workspaces` validate `redirect` there and additionally pass it through `safeRedirect` before navigating: only a same-origin path is honoured.
+`validateSearch` is the other transport boundary; use it for any URL parameter a route reads. `/login` and `/workspaces` validate `redirect` there and additionally pass it through `safeRedirect` before navigating: only a same-origin path is honoured, decided by resolving the value with the URL parser rather than by a prefix check, because `//host` and `/\host` are both protocol-relative to a browser.
 
 The three loading fallbacks, and what each is for:
 

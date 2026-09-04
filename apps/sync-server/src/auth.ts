@@ -53,7 +53,11 @@ export function configuredSocialProviders(
  *
  * Invitations are not emailed — there is no mail transport in the
  * template. The accept URL is logged instead, and the members page shows
- * it for copying.
+ * it for copying. Better Auth lets whoever is signed in with the invited
+ * address accept, and without a mail transport that address is never
+ * verified — anyone can sign up as it. Until `sendVerificationEmail` and
+ * `requireEmailVerification` are wired, the invitation URL together with
+ * the invited address is the credential; hand both over privately.
  */
 export function createAuth(options: CreateAuthOptions) {
   const { env, logger } = options;

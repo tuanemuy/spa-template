@@ -51,10 +51,13 @@ describe("sync server over sockets", () => {
   let backing: TestSyncServer;
   let origin: string;
   let close: () => Promise<void>;
+  /** Members removed after their socket opened. */
+  const revoked = new Set<string>();
 
   beforeEach(async () => {
     backing = await createTestSyncServer();
     await backing.seedWorkspace({ id: W, members: [ALICE] });
+    revoked.clear();
     // Reuse the test database, but with a socket-capable app on top.
     const hub = createChangeHub();
     const wired = createSyncApp({
@@ -63,9 +66,11 @@ describe("sync server over sockets", () => {
       authenticate: async (request, workspaceId) => {
         const userId = request.headers.get(TEST_USER_HEADER);
         if (userId === null) return { kind: "unauthenticated" };
+        if (revoked.has(userId)) return { kind: "forbidden" };
         return { kind: "actor", actor: { userId, workspaceId } };
       },
       upgradeWebSocket,
+      reauthorizeIntervalMs: 20,
     });
     const wss = new WebSocketServer({ noServer: true });
     const server = serve({
@@ -96,6 +101,7 @@ describe("sync server over sockets", () => {
     return createHttpSyncGateway({
       origin,
       workspaceId: W,
+      userId: userId ?? "anonymous",
       fetch: (input, init) =>
         fetch(input, {
           ...init,
@@ -148,6 +154,33 @@ describe("sync server over sockets", () => {
     });
     await closed;
     expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("reports `unauthorized` when the session belongs to another user, over HTTP and on the socket", async () => {
+    const gateway = gatewayAs(ALICE, { userId: "someone-else" });
+    expect((await gateway.pull({ since: 0 })).kind).toBe("unauthorized");
+
+    const onReady = vi.fn();
+    const closed = new Promise<void>((resolve) => {
+      gateway.subscribe({ onReady, onChange: vi.fn(), onClose: resolve });
+    });
+    await closed;
+    expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("closes a subscription whose membership was revoked after it opened", async () => {
+    const gateway = gatewayAs(ALICE);
+    let onClose: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      onClose = resolve;
+    });
+    await new Promise<void>((ready) => {
+      gateway.subscribe({ onReady: ready, onChange: vi.fn(), onClose });
+    });
+
+    revoked.add(ALICE);
+    await closed;
+    expect((await gateway.pull({ since: 0 })).kind).toBe("forbidden");
   });
 
   it("reports `outdated` on a protocol mismatch, over HTTP and on the socket", async () => {

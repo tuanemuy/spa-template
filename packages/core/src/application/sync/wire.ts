@@ -15,12 +15,19 @@ import type { SyncChange, TodoSnapshot } from "./change";
  * acts on in `X-Sync-Workspace` (query `workspace` on the socket), and
  * the session cookie identifies the user. The server answers `401`
  * without a session and `403` when the user is not a member.
+ *
+ * Version 3 added the user echo: every answer names the user the session
+ * resolved to (`X-Sync-User`; `userId` on the socket's `ready` frame).
+ * The replica's local database belongs to one user and the cookie is
+ * whatever the browser has — the echo is how the client notices that
+ * the two disagree and treats the answer as `unauthorized`.
  */
-export const SYNC_PROTOCOL_VERSION = 2;
+export const SYNC_PROTOCOL_VERSION = 3;
 export const SYNC_PROTOCOL_HEADER = "X-Sync-Protocol";
 export const SYNC_PROTOCOL_QUERY = "protocol";
 export const SYNC_WORKSPACE_HEADER = "X-Sync-Workspace";
 export const SYNC_WORKSPACE_QUERY = "workspace";
+export const SYNC_USER_HEADER = "X-Sync-User";
 
 /** Envelope bounds — shape / DoS guards, not business rules. */
 export const PUSH_MAX_EVENTS = 500;
@@ -32,8 +39,9 @@ const timestamp = z.number().int().nonnegative();
 const seq = z.number().int().nonnegative();
 const id = z.string().min(1).max(ID_MAX_LENGTH);
 
-/** Workspace ids are minted by the auth system; only their shape is checked here. */
+/** Workspace and user ids are minted by the auth system; only their shape is checked here. */
 export const workspaceIdSchema = z.string().min(1).max(ID_MAX_LENGTH);
+export const userIdSchema = z.string().min(1).max(ID_MAX_LENGTH);
 
 export const todoSnapshotSchema = z
   .object({
@@ -112,10 +120,11 @@ export type PullResponse = z.infer<typeof pullResponseSchema>;
 /**
  * Server → client frames on `/sync/ws`. `ready` is sent once the
  * connection is registered as a subscriber, so a client that pulls after
- * `ready` cannot miss a commit between the two.
+ * `ready` cannot miss a commit between the two; it names the user the
+ * socket was authorised for, as `X-Sync-User` does over HTTP.
  */
 export const serverMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready") }),
+  z.object({ type: z.literal("ready"), userId: userIdSchema }),
   z.object({ type: z.literal("change"), change: syncChangeSchema }),
 ]);
 

@@ -3,6 +3,14 @@ import { z } from "zod";
 const optionalString = z.string().min(1).optional();
 
 const envSchema = z.object({
+  /**
+   * `production` is what Better Auth keys its own safeguards on (rate
+   * limiting, refusing the development secret) and what makes
+   * `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` mandatory below.
+   */
+  NODE_ENV: z
+    .enum(["development", "test", "production"])
+    .default("development"),
   PORT: z.coerce.number().int().positive().default(3001),
   HOSTNAME: z.string().min(1).default("0.0.0.0"),
   DATABASE_URL: z.string().min(1).default("file:./data/sync.db"),
@@ -51,10 +59,25 @@ const envSchema = z.object({
   GOOGLE_CLIENT_SECRET: optionalString,
 });
 
+const PRODUCTION_REQUIRED = ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"] as const;
+
+const checkedEnvSchema = envSchema.superRefine((env, ctx) => {
+  if (env.NODE_ENV !== "production") return;
+  for (const key of PRODUCTION_REQUIRED) {
+    if (env[key] === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: [key],
+        message: `${key} is required when NODE_ENV=production`,
+      });
+    }
+  }
+});
+
 export type Env = z.infer<typeof envSchema>;
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const parsed = envSchema.safeParse(source);
+  const parsed = checkedEnvSchema.safeParse(source);
   if (!parsed.success) {
     throw new Error(`Invalid environment: ${parsed.error.message}`);
   }

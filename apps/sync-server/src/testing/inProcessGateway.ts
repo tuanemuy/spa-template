@@ -28,6 +28,9 @@ export function createInProcessSyncGateway(
   const http = createHttpSyncGateway({
     origin: "http://sync.test",
     workspaceId: options.workspaceId,
+    // Never compared when anonymous: the server refuses the request
+    // before it names anyone.
+    userId: options.userId ?? "anonymous",
     ...(options.protocolVersion !== undefined
       ? { protocolVersion: options.protocolVersion }
       : {}),

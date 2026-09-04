@@ -5,6 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 import { FakeIdGenerator } from "../../../application/__tests__/fakes";
 import {
   SYNC_PROTOCOL_HEADER,
+  SYNC_PROTOCOL_VERSION,
+  SYNC_USER_HEADER,
   SYNC_WORKSPACE_HEADER,
 } from "../../../application/sync/wire";
 import {
@@ -21,10 +23,16 @@ const [created] = attachEventIds<TodoEvent>(
 );
 if (created === undefined) throw new Error("fixture");
 
-const json = (status: number, body: unknown): Response =>
+const USER = "u1";
+
+/** An answer the server gives on this user's behalf, as the guard stamps it. */
+const json = (status: number, body: unknown, userId = USER): Response =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      [SYNC_USER_HEADER]: userId,
+    },
   });
 
 function gatewayAnswering(response: Response | Error) {
@@ -36,6 +44,7 @@ function gatewayAnswering(response: Response | Error) {
     gateway: createHttpSyncGateway({
       origin: "http://s",
       workspaceId: "w1",
+      userId: USER,
       fetch,
     }),
     fetch,
@@ -66,7 +75,7 @@ describe("createHttpSyncGateway: push", () => {
     expect(url).toBe("http://s/sync/push");
     expect(init.method).toBe("POST");
     const headers = init.headers as Record<string, string>;
-    expect(headers[SYNC_PROTOCOL_HEADER]).toBe("2");
+    expect(headers[SYNC_PROTOCOL_HEADER]).toBe(String(SYNC_PROTOCOL_VERSION));
     expect(headers[SYNC_WORKSPACE_HEADER]).toBe("w1");
     expect(JSON.parse(String(init.body))).toEqual({
       events: [
@@ -101,6 +110,11 @@ describe("createHttpSyncGateway: push", () => {
     expect(await gateway.push([created])).toEqual(expected);
   });
 
+  it("reports an answer given on another user's behalf as unauthorized", async () => {
+    const { gateway } = gatewayAnswering(json(200, { results: [] }, "u2"));
+    expect(await gateway.push([created])).toEqual({ kind: "unauthorized" });
+  });
+
   it("turns a refused envelope (400) into retryable results", async () => {
     const { gateway } = gatewayAnswering(json(400, { error: "INVALID" }));
     expect(await gateway.push([created])).toEqual({
@@ -118,7 +132,13 @@ describe("createHttpSyncGateway: push", () => {
   it.each([
     ["a network error", new TypeError("Failed to fetch")],
     ["a 5xx", json(503, {})],
-    ["a body it cannot parse", new Response("<html>", { status: 200 })],
+    [
+      "a body it cannot parse",
+      new Response("<html>", {
+        status: 200,
+        headers: { [SYNC_USER_HEADER]: USER },
+      }),
+    ],
   ])("reports %s as unreachable", async (_label, response) => {
     const { gateway } = gatewayAnswering(response);
     expect((await gateway.push([created])).kind).toBe("unreachable");
@@ -152,6 +172,11 @@ describe("createHttpSyncGateway: pull", () => {
     ["403", json(403, {}), "forbidden"],
     ["426", json(426, {}), "outdated"],
     ["network", new TypeError("offline"), "unreachable"],
+    [
+      "another user's page",
+      json(200, { changes: [], cursor: 0, hasMore: false }, "u2"),
+      "unauthorized",
+    ],
   ])("maps %s", async (_label, response, kind) => {
     const { gateway } = gatewayAnswering(response);
     expect((await gateway.pull({ since: 0 })).kind).toBe(kind);
@@ -181,12 +206,16 @@ describe("createHttpSyncGateway: subscribe", () => {
     }
   }
 
-  it("dispatches ready / change frames and closes once", () => {
-    const gateway = createHttpSyncGateway({
+  const socketGateway = () =>
+    createHttpSyncGateway({
       origin: "https://s",
       workspaceId: "w1",
+      userId: USER,
       webSocket: (url) => new FakeSocket(url),
     });
+
+  it("dispatches ready / change frames and closes once", () => {
+    const gateway = socketGateway();
     const onReady = vi.fn();
     const onChange = vi.fn();
     const onClose = vi.fn();
@@ -195,8 +224,12 @@ describe("createHttpSyncGateway: subscribe", () => {
     const socket = FakeSocket.last;
     if (socket === null) throw new Error("no socket");
 
-    expect(socket.url).toBe("wss://s/sync/ws?protocol=2&workspace=w1");
-    socket.fire("message", { data: JSON.stringify({ type: "ready" }) });
+    expect(socket.url).toBe(
+      `wss://s/sync/ws?protocol=${SYNC_PROTOCOL_VERSION}&workspace=w1`,
+    );
+    socket.fire("message", {
+      data: JSON.stringify({ type: "ready", userId: USER }),
+    });
     socket.fire("message", { data: "not json" });
     socket.fire("message", { data: JSON.stringify({ type: "unknown" }) });
     socket.fire("message", {
@@ -221,10 +254,27 @@ describe("createHttpSyncGateway: subscribe", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("closes without ready when the socket was authorised for another user", () => {
+    const gateway = socketGateway();
+    const onReady = vi.fn();
+    const onClose = vi.fn();
+    gateway.subscribe({ onReady, onChange: vi.fn(), onClose });
+    const socket = FakeSocket.last;
+    if (socket === null) throw new Error("no socket");
+
+    socket.fire("message", {
+      data: JSON.stringify({ type: "ready", userId: "u2" }),
+    });
+    expect(onReady).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(socket.closed).toBe(true);
+  });
+
   it("closes the subscription when the socket cannot be created", async () => {
     const gateway = createHttpSyncGateway({
       origin: "http://s",
       workspaceId: "w1",
+      userId: USER,
       webSocket: () => {
         throw new Error("no WebSocket here");
       },

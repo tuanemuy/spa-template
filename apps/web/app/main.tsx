@@ -30,13 +30,16 @@ async function main(): Promise<void> {
     session === null
       ? null
       : await bootstrapRuntime({
+          userId: session.userId,
           workspaceId: session.workspaceId,
           // Same origin: Vite proxies `/sync` in development, the sync
           // server serves `dist/` in production. The session cookie rides
-          // along; the workspace goes in a header.
+          // along; the workspace goes in a header, and the server's echo
+          // of the user is checked against the hint.
           gateway: createHttpSyncGateway({
             origin: window.location.origin,
             workspaceId: session.workspaceId,
+            userId: session.userId,
           }),
           onVersionChange: () => {
             window.alert(

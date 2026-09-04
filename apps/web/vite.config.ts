@@ -51,10 +51,13 @@ export default defineConfig({
       },
       workbox: {
         // Everything the shell needs is precached at install; there is no
-        // runtime caching, so `/sync` never meets the worker's cache.
+        // runtime caching, so `/sync` and `/api` never meet the worker's
+        // cache. Both are also kept out of the navigation fallback: an
+        // OAuth provider navigates back to `/api/auth/callback/*`, and a
+        // precached shell there would swallow the round trip.
         globPatterns: ["**/*.{js,css,html,svg,woff2,webmanifest}"],
         navigateFallback: "/index.html",
-        navigateFallbackDenylist: [/^\/sync(\/|$)/],
+        navigateFallbackDenylist: [/^\/sync(\/|$)/, /^\/api(\/|$)/],
         cleanupOutdatedCaches: true,
       },
     }),

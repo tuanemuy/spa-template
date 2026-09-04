@@ -21,15 +21,15 @@ function isSocialProvider(value: unknown): value is SocialProvider {
 type Props = {
   /** Where an OAuth round trip lands; the login page, which then continues. */
   callbackPath: string;
-  onSignedIn: (user: { id: string }) => void;
 };
 
 /**
  * Email + password (sign in or sign up) and whichever social providers
  * the server has credentials for — asked from `/api/auth-config` so the
- * buttons match the deployment rather than the build.
+ * buttons match the deployment rather than the build. A successful sign
+ * in needs no callback: `useSession` on the page refreshes by itself.
  */
-export function LoginForm({ callbackPath, onSignedIn }: Props) {
+export function LoginForm({ callbackPath }: Props) {
   const [mode, setMode] = useState<"signIn" | "signUp">("signIn");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -70,9 +70,7 @@ export function LoginForm({ callbackPath, onSignedIn }: Props) {
             );
       if (result.error) {
         setMessage(result.error.message ?? "ログインに失敗しました");
-        return;
       }
-      onSignedIn(result.data.user);
     } catch (cause) {
       setMessage(displayError(cause));
     } finally {

@@ -39,6 +39,7 @@ export type TestSyncServerOptions = Readonly<{
   staticRoot?: string;
   /** Replaces the header-based fake; the default consults the real membership table. */
   authenticate?: Authenticate;
+  reauthorizeIntervalMs?: number;
 }>;
 
 const silentLogger: Logger = {
@@ -89,6 +90,9 @@ export async function createTestSyncServer(
     ),
     ...(options.staticRoot !== undefined
       ? { staticRoot: options.staticRoot }
+      : {}),
+    ...(options.reauthorizeIntervalMs !== undefined
+      ? { reauthorizeIntervalMs: options.reauthorizeIntervalMs }
       : {}),
   });
   return {

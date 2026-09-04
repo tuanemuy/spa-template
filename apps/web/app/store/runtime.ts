@@ -1,9 +1,14 @@
 import {
+  deleteIndexedDb,
+  listIndexedDbWorkspaces,
+} from "@repo/core/adapters/indexeddb/client";
+import {
   type BrowserRuntime,
   createBrowserContainer,
 } from "@repo/core/application/di/browser";
 import type { BrowserContainer } from "@repo/core/application/di/types";
 import type { Logger } from "@repo/core/application/ports/logger";
+import type { UnprocessedCounts } from "@repo/core/application/ports/outboxRepository";
 import type { RelayTrigger } from "@repo/core/application/ports/relayTrigger";
 import { bootstrap } from "@repo/core/application/sync/bootstrap";
 import {
@@ -46,9 +51,10 @@ export type AppRuntime = Readonly<{
   actions: TodoActions;
   sync: SyncControls;
   /**
-   * Deletes the workspace database — but only once every local change
-   * has reached the server. With unsynced rows it returns `unsynced` and
-   * changes nothing; pass `discardUnsynced` to drop them deliberately.
+   * Deletes every workspace database this user has on this browser — but
+   * only once every local change in all of them has reached the server.
+   * With unsynced rows anywhere it returns `unsynced` and changes
+   * nothing; pass `discardUnsynced` to drop them deliberately.
    */
   logout: (options?: { discardUnsynced?: boolean }) => Promise<LogoutResult>;
   /** Stops the relay and releases the connection; the data stays. */
@@ -57,10 +63,12 @@ export type AppRuntime = Readonly<{
 
 export type BootstrapRuntimeOptions = Readonly<{
   /**
-   * Names the workspace database to open (`spa-template:<workspaceId>`).
-   * The gateway carries the same id to the server; the two are one value
-   * in the app and only differ in tests that fake several browsers.
+   * Together they name the workspace database to open
+   * (`spa-template:<userId>:<workspaceId>`). The gateway carries the
+   * same two ids to the server; they are one value each in the app and
+   * only differ in tests that fake several browsers.
    */
+  userId: string;
   workspaceId: string;
   onVersionChange?: () => void;
   logger?: Logger;
@@ -87,7 +95,7 @@ export async function bootstrapRuntime(
   options: BootstrapRuntimeOptions,
 ): Promise<AppRuntime> {
   requestPersistentStorage();
-  const { workspaceId } = options;
+  const { userId, workspaceId } = options;
   const gateway = options.gateway ?? UnreachableSyncGateway;
 
   // The unit of work kicks the relay after every commit; the runner that
@@ -96,6 +104,7 @@ export async function bootstrapRuntime(
   const relayTrigger: RelayTrigger = { kick: () => runnerRef?.kick() };
 
   const browser: BrowserRuntime = await createBrowserContainer({
+    userId,
     workspaceId,
     relayTrigger,
     ...(options.onVersionChange !== undefined
@@ -168,13 +177,28 @@ export async function bootstrapRuntime(
       },
     },
     logout: async (logoutOptions = {}) => {
-      const counts = await container.outboxRepository.countUnprocessed();
-      const unsynced = counts.pending + counts.quarantined;
-      if (unsynced > 0 && logoutOptions.discardUnsynced !== true) {
+      // The other workspaces this user switched away from are still on
+      // disk; they go too, and their outboxes count the same as ours.
+      const others = (await listIndexedDbWorkspaces(userId)).filter(
+        (other) => other !== workspaceId,
+      );
+      const counts = {
+        ...(await container.outboxRepository.countUnprocessed()),
+      };
+      for (const other of others) {
+        const there = await countUnprocessedIn(userId, other, options.logger);
+        counts.pending += there.pending;
+        counts.quarantined += there.quarantined;
+      }
+      if (
+        counts.pending + counts.quarantined > 0 &&
+        logoutOptions.discardUnsynced !== true
+      ) {
         return { kind: "unsynced", ...counts };
       }
       await teardown();
       await browser.destroy();
+      for (const other of others) await deleteIndexedDb(userId, other);
       return { kind: "done" };
     },
     close: async () => {
@@ -196,6 +220,23 @@ function initialState(
     case "forbidden":
     case "outdated":
       return outcome;
+  }
+}
+
+async function countUnprocessedIn(
+  userId: string,
+  workspaceId: string,
+  logger: Logger | undefined,
+): Promise<UnprocessedCounts> {
+  const other = await createBrowserContainer({
+    userId,
+    workspaceId,
+    ...(logger !== undefined ? { logger } : {}),
+  });
+  try {
+    return await other.container.outboxRepository.countUnprocessed();
+  } finally {
+    other.close();
   }
 }
 

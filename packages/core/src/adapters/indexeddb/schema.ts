@@ -11,9 +11,19 @@ export const DATABASE_NAME_PREFIX = "spa-template";
  */
 export const DATABASE_VERSION = 1;
 
-/** One database per workspace so a logout can drop it wholesale. */
-export function databaseName(workspaceId: string): string {
-  return `${DATABASE_NAME_PREFIX}:${workspaceId}`;
+/**
+ * One database per user and workspace. The user is part of the name so
+ * that two accounts signing in on one browser never share a store — or
+ * an outbox: a pending event is only ever pushed by the account that
+ * wrote it. Every database of one user shares a prefix, which is how a
+ * logout finds them all.
+ */
+export function databaseName(userId: string, workspaceId: string): string {
+  return `${userDatabasePrefix(userId)}${workspaceId}`;
+}
+
+export function userDatabasePrefix(userId: string): string {
+  return `${DATABASE_NAME_PREFIX}:${userId}:`;
 }
 
 // Timestamps are stored as epoch milliseconds rather than `Date` so rows

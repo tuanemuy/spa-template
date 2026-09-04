@@ -1,5 +1,8 @@
 import "fake-indexeddb/auto";
-import { deleteIndexedDb } from "@repo/core/adapters/indexeddb/client";
+import {
+  deleteIndexedDb,
+  listIndexedDbWorkspaces,
+} from "@repo/core/adapters/indexeddb/client";
 import type { Logger } from "@repo/core/application/ports/logger";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -30,11 +33,15 @@ afterEach(async () => {
  */
 async function openTabs(): Promise<[AppRuntime, AppRuntime]> {
   sequence += 1;
+  // One user per test: `logout` sweeps every database of the user, so
+  // sharing one across tests would let them see each other's outboxes.
+  const userId = `tabs-user-${Date.now()}-${sequence}`;
   const workspaceId = `tabs-test-${Date.now()}-${sequence}`;
   const bus = createFakeTabBus();
   const locks = createFakeLockManager();
   const open = () =>
     bootstrapRuntime({
+      userId,
       workspaceId,
       logger: silentLogger,
       channel: bus.connect(),
@@ -47,7 +54,7 @@ async function openTabs(): Promise<[AppRuntime, AppRuntime]> {
   cleanups.push(async () => {
     await a.close();
     await b.close();
-    await deleteIndexedDb(workspaceId);
+    await deleteIndexedDb(userId, workspaceId);
   });
   await Promise.all([
     a.todos.collection.preload(),
@@ -105,6 +112,42 @@ describe("mutations propagate between tabs", () => {
     expect(refused).toEqual({ kind: "unsynced", pending: 1, quarantined: 0 });
     // Nothing was torn down: B still reads the row.
     expect(b.todos.collection.size).toBe(1);
+  });
+
+  it("logout counts and deletes every workspace database of the user, not only the current one", async () => {
+    sequence += 1;
+    const userId = `tabs-user-${Date.now()}-${sequence}`;
+    const open = (workspaceId: string) =>
+      bootstrapRuntime({
+        userId,
+        workspaceId,
+        logger: silentLogger,
+        channel: createFakeTabBus().connect(),
+        lock: createFakeLockManager().lock,
+        visibility: () => "visible",
+        pollIntervalMs: 60_000,
+      });
+    const first = await open("first");
+    await first.actions.createTodo("left behind").transaction.isPersisted
+      .promise;
+    await first.close();
+    const second = await open("second");
+    cleanups.push(async () => {
+      for (const workspaceId of await listIndexedDbWorkspaces(userId)) {
+        await deleteIndexedDb(userId, workspaceId);
+      }
+    });
+
+    expect(await listIndexedDbWorkspaces(userId)).toEqual(["first", "second"]);
+    expect(await second.logout()).toEqual({
+      kind: "unsynced",
+      pending: 1,
+      quarantined: 0,
+    });
+    expect(await second.logout({ discardUnsynced: true })).toEqual({
+      kind: "done",
+    });
+    expect(await listIndexedDbWorkspaces(userId)).toEqual([]);
   });
 
   it("requeue and discard of a quarantined aggregate are visible to the other tab", async () => {

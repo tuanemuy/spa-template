@@ -30,6 +30,7 @@ const silentLogger: Logger = {
   error: () => {},
 };
 
+const USER = "board-user";
 let sequence = 0;
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -37,6 +38,7 @@ async function makeRuntime(): Promise<AppRuntime> {
   sequence += 1;
   const workspaceId = `board-test-${Date.now()}-${sequence}`;
   const runtime = await bootstrapRuntime({
+    userId: USER,
     workspaceId,
     logger: silentLogger,
     channel: NoopTabChannel,
@@ -53,7 +55,7 @@ async function makeRuntime(): Promise<AppRuntime> {
   await runtime.todos.refresh([ID_A, ID_B]);
   cleanups.push(async () => {
     await runtime.close();
-    await deleteIndexedDb(workspaceId);
+    await deleteIndexedDb(USER, workspaceId);
   });
   return runtime;
 }

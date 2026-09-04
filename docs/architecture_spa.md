@@ -35,7 +35,7 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 | プロパティ単位の observable | TanStack DB collection + 行単位の live query |
 | 冪等な消費 | サーバーの `processed_events` で event id による重複排除 |
 | Sync engine のロールバック | `rejected` 応答に同梱された `SyncChange` を `applyRemoteChange` で適用する |
-| 認証のショートカット | `localStorage` の session hint（user / workspace の id と名前）の有無で描画可否を決め、セッションは検証しない。セッション本体は Better Auth の HttpOnly Cookie にあり、最初の同期リクエストで `401` / `403` として受ける |
+| 認証のショートカット | `localStorage` の session hint（user / workspace の id と名前）の有無で描画可否を決め、セッションは検証しない。セッション本体は Better Auth の HttpOnly Cookie にあり、最初の同期リクエストで `401` / `403` として受ける。応答は解決した user も返し（`X-Sync-User`）、hint の user と違えば `unauthorized` として扱う |
 | Web Worker 上の sync engine | 採用しない。`adapters/indexeddb/` と `application/sync/` は DOM 非依存に保つ |
 
 ## 構成
@@ -152,7 +152,7 @@ type ApplyResult =
 - bootstrap は `pull(since = 0)` を `hasMore` が偽になるまで繰り返し、1 つの IDB トランザクションで `todos` を全消去して snapshot を書き、`cursor` を設定し、pending を持つ aggregate をリベースする。途中で失敗したら `todos` と `cursor` に触れない。outbox は常に保持する。
 - サーバーは tombstone と `processed_events` を一定期間で prune し、prune 済み `sync_seq` 以前の `pull` に `410` を返す。クライアントは `410` で bootstrap をやり直す。
 - 全エンドポイントは `X-Sync-Protocol: <SYNC_PROTOCOL_VERSION>` を要求し、不一致は `426`。クライアントは `426` で status を `outdated` にして relay を止め、Service Worker の更新とリロードを促す。
-- 全リクエストは Cookie のセッションと `X-Sync-Workspace`（ws は `?workspace=`）を伴う。サーバーは `MembershipReader` で両者を `Actor { userId, workspaceId }` に解決してからハンドラを実行し、セッション無しは `401`、非メンバーは `403` を返す。クライアントは `401` で status を `unauthorized` にして relay を止め `/login` へ、`403` で `forbidden` にして `/workspaces` へ遷移する。ローカルデータはどちらでも消さない。
+- 全リクエストは Cookie のセッションと `X-Sync-Workspace`（ws は `?workspace=`）を伴う。サーバーは `MembershipReader` で両者を `Actor { userId, workspaceId }` に解決してからハンドラを実行し、セッション無しは `401`、非メンバーは `403` を返す。クライアントは `401` で status を `unauthorized` にして relay を止め `/login` へ、`403` で `forbidden` にして `/workspaces` へ遷移する。ローカルデータはどちらでも消さない。応答（ws は `ready`）は解決した user を返し、gateway は自分の `userId` と照合して違えば `unauthorized` にする。開いたソケットはサーバーが一定間隔（既定 60 秒）で同じ認可を再実行し、失効していれば閉じる。
 - `SyncStore` は workspace 単位で開く（`apply(workspaceId, fn)`）。他 workspace の aggregate は「存在しない」として読まれ、書き込みは `ConflictError` で拒否される。`sync_seq` はサーバー全体で 1 本のまま、workspace は行を分割するだけとする。
 
 ### エンドポイント
@@ -165,7 +165,7 @@ type ApplyResult =
 
 ### ブラウザランタイム
 
-- DB 名は `spa-template:<workspaceId>`。`workspaceId` は Better Auth の organization id で、session hint（`localStorage` の `spa-template:session`）から読む。ログアウトは pending outbox が空であることを条件に DB を削除し、hint を消し、最後にサーバーのセッションを終了する（到達不能なら Cookie の失効に任せる）。pending がある場合は同期完了を待つか、破棄を明示的に選ばせる。
+- DB 名は `spa-template:<userId>:<workspaceId>`。`workspaceId` は Better Auth の organization id で、`userId` とともに session hint（`localStorage` の `spa-template:session`）から読む。user を名前に含めるのは、同じブラウザで別アカウントがログインしても store と outbox を共有させないため。ログアウトはこのユーザーの全 workspace DB を対象に、pending outbox が空であることを条件に削除し、hint を消し、最後にサーバーのセッションを終了する（到達不能なら Cookie の失効に任せる）。pending がある場合は同期完了を待つか、破棄を明示的に選ばせる。
 - IDB の version はスキーマ変更ごとに上げ、`upgrade` で移行する。`blocking` を受けた接続は閉じ、再読み込みを促す。
 - Service Worker は `registerType: "prompt"` とし、更新をユーザーに促す。
 - UI は collection の live query だけを読む。リストは行 id の並びだけを購読し、行は自分の id で購読する。1 フィールドの変更はその行だけを再レンダリングする。
@@ -175,7 +175,7 @@ type ApplyResult =
 
 1. `<head>` のインライン script が `localStorage` からテーマ設定を読み、bundle 到着前に app shell を正しい配色で描画する。
 2. `main.tsx` が `localStorage` の session hint を読む。無ければ runtime を作らず公開ルート（`/login` / `/workspaces` / `/invite/$id`）だけを描画し、ログインフローが hint を書いてリロードする。
-3. `createBrowserContainer(workspaceId)` が DB を開き、`BrowserContainer` を組み立てる。
+3. `createBrowserContainer(userId, workspaceId)` が DB を開き、`BrowserContainer` を組み立てる。
 4. app shell を描画する。一覧領域だけが collection の ready を待つ。
 5. `meta.cursor` があれば 6 へ進む。なければ `bootstrap` を実行する。`unreachable` なら空のローカルストアで 6 へ進み、status を `offline` にする。`401` / `403` も空のローカルストアで続行し、status を `unauthorized` / `forbidden` にする（`_authed` のガードがそれを見て `/login` / `/workspaces` へ遷移する）。
 6. collection が `todoRepository.findAll` でハイドレートする。
@@ -279,7 +279,7 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - 同期状態は `SyncStatusStore`（`useSyncExternalStore` 互換）に載せる。リーダーは tick ごとに IDB から `countUnprocessed` / `listQuarantined` を読んで store と channel に流す。`status` メッセージには件数だけを載せ、フォロワーは受信時に自分の接続で `listQuarantined` を読み直す。初期 state は `offline` で、最初の push が成功するまで変わらない。
 - `unauthorized` / `outdated` を受けたリーダーはロックを解放し、再取得しない。次にロックを取ったタブも最初の push で同じ結果を受けて止まる。
 - `requeueQuarantined` / `discardQuarantined` はどのタブからでも実行でき、実行後に `kick` してリーダーから status を再送させる。
-- `AppRuntime.logout()` は `countUnprocessed` の pending + quarantined が 0 でなければ `unsynced` を返して何もしない。`discardUnsynced: true` で `BrowserRuntime.destroy()`（接続を閉じて `deleteIndexedDb`）を実行する。他タブの接続は `versionchange` を受けて `blocking` で閉じ、再読み込みを促す。
+- `AppRuntime.logout()` は `listIndexedDbWorkspaces(userId)` でこのユーザーの全 workspace DB を数え、各 `countUnprocessed` の pending + quarantined の合計が 0 でなければ `unsynced` を返して何もしない。`discardUnsynced: true` で `BrowserRuntime.destroy()`（接続を閉じて `deleteIndexedDb`）を実行し、残りの DB も削除する。他タブの接続は `versionchange` を受けて `blocking` で閉じ、再読み込みを促す。
 - delete は `TodoBoard` が所有する（optimistic 削除で行が unmount されるため、行にエラー UI を置けない）。rename は `TodoItem` のインライン編集で、行が所有する。
 - 2 タブ間の伝播は `apps/web/app/store/__tests__/tabPropagation.test.ts` で固定した。`bootstrapRuntime` を 2 つ起こし、fake の bus / lock で繋いで add / rename / toggle / delete と quarantine の requeue / discard、ログアウトの拒否を確認する。relay runner 単体は `apps/web/app/sync/__tests__/relayRunner.test.ts`。
 - 同期済み tombstone の prune は `syncSeq` を持たないため Phase 4 に送った。
@@ -307,7 +307,7 @@ add / rename / delete を移植する。IDB 版 `OutboxRepository` の残り、`
 - port は 2 つ足した。サーバー側は `application/ports/syncStore.ts` の `SyncStore`（`apply(fn)` が単一ライターのトランザクション、`findChange` / `pull` / `pruneTombstones` / `pruneProcessedEvents`）、クライアント側は `application/ports/replicaUnitOfWork.ts` の `ReplicaUnitOfWorkProvider`（`todos` + `outbox` + `meta` にまたがる 1 つの IDB `readwrite` トランザクション。OCC なし）。コンテナは `ReplicaContainer`（`BrowserContainer` に合成）と `SyncServerContainer`（`di/syncServer.ts`）。
 - `application/sync/` は `change.ts`（`SyncChange` / `TodoSnapshot` と変換）、`wire.ts`（envelope / push / pull / ws フレームの zod schema、`SYNC_PROTOCOL_VERSION`、`toWireEvent`）、`applyPushedEvent.ts`（`decodePushedEvent` と、直列化して commit 直後に `onCommitted` を呼ぶ `createPushApplier`）、`applyRemoteChange.ts`（`rebaseAggregate` / `foldPending` を `bootstrap` と共有）、`downlink.ts`（subscribe → `ready` → pull → バッファ排出。`gone` と cursor 無しは `bootstrap`）。relay runner がリーダー取得時に `connect`、解放時に `disconnect`、切断中は tick ごとに `catchUp` する。
 - `SyncGateway` に `pull` と `subscribe` を足した。HTTP 実装は `adapters/http/syncGateway.ts`（`fetch` と `WebSocket` を注入可能）。`400` は「この build が作った envelope を拒否された」なので全 event を `retryable` として返し、outbox の再試行予算で quarantine に落とす。無限に黙って再送しない。
-- WebSocket は `@hono/node-server` 2.x 内蔵の `upgradeWebSocket` + `ws`。ブラウザは upgrade にヘッダを付けられないので `/sync/ws?protocol=<N>` で版を渡す。サーバーは hub に登録してから `{ type: "ready" }` を送り、クライアントは `ready` を受けてから `pull` する（`onOpen` は 101 応答より後に走るため、`open` だけでは登録完了を保証できない）。配信は `createPushApplier` の直列区間内で commit 直後に行うので、並行 push でも `seq` 順が崩れない。
+- WebSocket は `@hono/node-server` 2.x 内蔵の `upgradeWebSocket` + `ws`。ブラウザは upgrade にヘッダを付けられないので `/sync/ws?protocol=<N>` で版を渡す。サーバーは hub に登録してから `{ type: "ready", userId }` を送り、クライアントは `ready` を受けてから `pull` する（`onOpen` は 101 応答より後に走るため、`open` だけでは登録完了を保証できない）。配信は `createPushApplier` の直列区間内で commit 直後に行うので、並行 push でも `seq` 順が崩れない。
 - `applyTodoEvent` の `now` にはサーバー・クライアントとも `event.occurredAt` を渡す。サーバーの適用結果とクライアントのリベース結果（`updatedAt` まで）が一致し、echo で行が揺れない。
 - クライアントは `change.seq < row.syncSeq` のときだけ無視する（等しければ再適用）。`rejected` のロールバックはサーバーの現在値（すでに適用済みの `seq`）を quarantine 後に畳み直す操作なので、等号で弾くと巻き戻らない。
 - libSQL の `todos` に `deleted_at` / `sync_seq` を足し（migration `0002`）、`sync_state` テーブルに `seq`（最後に採番した値。tombstone の prune で `MAX(sync_seq)` が下がっても再利用しないため）と `pruned_seq`（prune 済み tombstone の最大 `seq`。`0 < since < pruned_seq` の pull が `410`）を持つ。`LibsqlTodoRepository.delete` も tombstone 書き込みに変えた。usecase 経路で書かれた行は `sync_seq = 0` のまま `pull` に現れない。
@@ -400,3 +400,17 @@ Better Auth を同期サーバーに載せ、workspace を organization + member
 - **ルート。** `routes/_authed.tsx`（`beforeLoad` が router context の hint を同期的に見て `/login` へ redirect。component の `SyncGuard` が status の `unauthorized` / `forbidden` で遷移する）の下に `todo/` を移した。`/login`（`useSession` が既にあれば継続。hint の userId と一致すれば `redirect` 先へフルリロード、違えば `/workspaces` へ。OAuth の callback もここ）、`/workspaces`（一覧・作成・届いた招待の受諾。選択は hint を書いて `/todo` へリロード）、`/invite/$id`（受諾 / 辞退）、`/todo/members`（メンバー一覧・招待リンク発行・取り消し・除名）。公開ページの `SignedIn` だけが Better Auth のセッションをネットワークで確認する。
 - **テスト。** `createTestSyncServer` は `X-Test-User` ヘッダを user id として扱い、membership は本物の `member` テーブルを読む（`seedWorkspace` で用意）。`createInProcessSyncGateway({ userId, workspaceId })`。固定したもの: workspace 越しの read / write が拒否されること（`syncStore.integration` / `applyPushedEvent.integration`）、`401` / `403` / `400`（`app.integration`）、実ソケットでの `401`（`server.integration`）、`forbidden` で relay が止まること（`relayRunner.test` / `syncRoundTrip.integration`）、hint の round trip と壊れた storage への耐性（`auth/__tests__/sessionHint.test.ts`）。
 - **残したもの。** `pruned_seq` はサーバー全体で 1 つなので、他 workspace の tombstone が prune されても古い cursor の replica は bootstrap し直す（安全側）。招待メールの送信、パスワードリセット、`activeOrganizationId` の利用（同期は常にヘッダの workspace を使う）は入れていない。
+
+### Phase 10: 認証レビューの反映（完了）
+
+Phase 9 のレビューで見つかった穴を塞いだ。
+
+- **OAuth callback と Service Worker。** `navigateFallbackDenylist` に `/api` を足した。provider からの `/api/auth/callback/*` はトップレベルのナビゲーションなので、除外しないと SW がプリキャッシュの shell を返して往復が終わらない。
+- **open redirect。** `safeRedirect` は接頭辞の検査をやめ、`new URL(value, origin)` で解決して origin を比較する。`//host` と `/\host` を同じに読むのはブラウザの URL パーサーなので、パーサーに判定させる。
+- **wire v3。** 全応答が解決した user を返す（`X-Sync-User`、ws は `ready.userId`）。`createHttpSyncGateway` は `userId` を必須にし、他人の user で返った 2xx と `ready` を `unauthorized` にする。hint は資格情報ではないので、Cookie が誰のものかはサーバーに言わせる。
+- **ソケットの再認可。** `/sync/ws` は `reauthorizeIntervalMs`（既定 60 秒）ごとに upgrade 時の `Request` で `authenticate` を再実行し、失効なら `4401` / `4403` で閉じる。除名や失効が「次のリクエスト」だけでなくストリームにも効く。
+- **DB をユーザー単位に。** DB 名を `spa-template:<userId>:<workspaceId>` にした。別アカウントが同じブラウザでログインしても前の人の outbox を push しない。`logout` は `indexedDB.databases()` でこのユーザーの全 workspace DB を数え、まとめて削除する。
+- **`/login` の副作用。** 既存セッションの継続処理を render 中から `useEffect` に移し、`LoginForm` の `onSignedIn` を消した（`useSession` がサインイン後に自動で更新される）。
+- **本番の必須 env。** `NODE_ENV=production` のとき `BETTER_AUTH_SECRET` と `BETTER_AUTH_URL` を `env.ts` で必須にした。Better Auth の rate limit と secret の拒否も同じ変数で有効になる。
+- **招待の信頼モデル。** メール検証が無いので「招待 URL + 宛先アドレス」が資格情報だと `auth.ts` と `docs/runtime_node.md` に明記した。`InvitationCard` の到達しない分岐（宛先違い・処理済み）は消し、`MembersPanel` は owner / admin にだけ管理 UI を出す。
+- **テスト。** `redirect.test.ts`、`env.test.ts`、本物の Better Auth の Cookie で `createAuthenticate` を通す `auth.integration.test.ts`、他人の user での `unauthorized`（gateway 単体・実ソケット）、除名後にソケットが閉じること、ログアウトが全 workspace DB を数えて消すこと。

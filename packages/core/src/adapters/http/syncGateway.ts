@@ -13,6 +13,7 @@ import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_QUERY,
   SYNC_PROTOCOL_VERSION,
+  SYNC_USER_HEADER,
   SYNC_WORKSPACE_HEADER,
   SYNC_WORKSPACE_QUERY,
   serverMessageSchema,
@@ -44,6 +45,13 @@ export type WebSocketFactory = (url: string) => WebSocketLike;
 export type HttpSyncGatewayOptions = Readonly<{
   /** The workspace every request of this gateway acts on. */
   workspaceId: string;
+  /**
+   * The user the local database belongs to. The server echoes the user
+   * its session resolved to; an answer for anyone else is `unauthorized`,
+   * because pushing this replica's outbox under another account is the
+   * one thing the cookie alone cannot prevent.
+   */
+  userId: string;
   /** Origin of the sync server (`http://localhost:3001`). Defaults to the page origin. */
   origin?: string;
   fetch?: FetchLike;
@@ -62,7 +70,8 @@ export type HttpSyncGatewayOptions = Readonly<{
  * pull is `gone`. A `400` (the envelope was refused) is reported as `ok`
  * with every event `retryable`, so the outbox's retry budget — not an
  * endless silent loop — decides what happens to a request this build
- * cannot form.
+ * cannot form. An accepted answer that names a user other than `userId`
+ * (`X-Sync-User`, or `userId` on `ready`) is `unauthorized` as well.
  */
 export function createHttpSyncGateway(
   options: HttpSyncGatewayOptions,
@@ -76,6 +85,8 @@ export function createHttpSyncGateway(
     [SYNC_PROTOCOL_HEADER]: version,
     [SYNC_WORKSPACE_HEADER]: options.workspaceId,
   };
+  const answeredFor = (response: Response): boolean =>
+    response.headers.get(SYNC_USER_HEADER) === options.userId;
 
   return {
     push: async (events) => {
@@ -105,6 +116,7 @@ export function createHttpSyncGateway(
       if (!response.ok) {
         return { kind: "unreachable", cause: httpError(response) };
       }
+      if (!answeredFor(response)) return { kind: "unauthorized" };
       const parsed = pushResponseSchema.safeParse(await readJson(response));
       if (!parsed.success) {
         return { kind: "unreachable", cause: parsed.error };
@@ -136,6 +148,7 @@ export function createHttpSyncGateway(
       if (!response.ok) {
         return { kind: "unreachable", cause: httpError(response) };
       }
+      if (!answeredFor(response)) return { kind: "unauthorized" };
       const parsed = pullResponseSchema.safeParse(await readJson(response));
       if (!parsed.success) {
         return { kind: "unreachable", cause: parsed.error };
@@ -162,6 +175,13 @@ export function createHttpSyncGateway(
         queueMicrotask(closeOnce);
         return { close: () => {} };
       }
+      const closeSocket = (): void => {
+        try {
+          socket.close();
+        } catch {
+          // already closed
+        }
+      };
       socket.addEventListener("message", (event) => {
         if (closed || typeof event.data !== "string") return;
         let raw: unknown;
@@ -172,28 +192,28 @@ export function createHttpSyncGateway(
         }
         const message = serverMessageSchema.safeParse(raw);
         if (!message.success) return;
-        if (message.data.type === "ready") handlers.onReady();
-        else handlers.onChange(message.data.change);
+        if (message.data.type === "change") {
+          handlers.onChange(message.data.change);
+        } else if (message.data.userId === options.userId) {
+          handlers.onReady();
+        } else {
+          // Someone else's session: never `ready`, and the next pull
+          // reports `unauthorized` through the header check.
+          closeSocket();
+          closeOnce();
+        }
       });
       socket.addEventListener("close", closeOnce);
       socket.addEventListener("error", () => {
         // Browsers always follow `error` with `close`; close explicitly so
         // the runner does not wait on an implementation that may not.
-        try {
-          socket.close();
-        } catch {
-          // already closed
-        }
+        closeSocket();
         closeOnce();
       });
       return {
         close: () => {
           closed = true;
-          try {
-            socket.close();
-          } catch {
-            // already closed
-          }
+          closeSocket();
         },
       };
     },
