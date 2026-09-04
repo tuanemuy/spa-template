@@ -13,6 +13,8 @@ import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_QUERY,
   SYNC_PROTOCOL_VERSION,
+  SYNC_WORKSPACE_HEADER,
+  SYNC_WORKSPACE_QUERY,
   serverMessageSchema,
   toWireEvent,
 } from "@repo/core/application/sync/wire";
@@ -40,6 +42,8 @@ export interface WebSocketLike {
 export type WebSocketFactory = (url: string) => WebSocketLike;
 
 export type HttpSyncGatewayOptions = Readonly<{
+  /** The workspace every request of this gateway acts on. */
+  workspaceId: string;
   /** Origin of the sync server (`http://localhost:3001`). Defaults to the page origin. */
   origin?: string;
   fetch?: FetchLike;
@@ -49,22 +53,29 @@ export type HttpSyncGatewayOptions = Readonly<{
 
 /**
  * `SyncGateway` over the HTTP + WebSocket protocol of `apps/sync-server`.
+ * The session travels as the browser's cookie; the workspace as the
+ * `X-Sync-Workspace` header (query `workspace` on the socket).
  *
  * Every failure becomes an outcome, never a throw: a network error or a
  * response the client cannot interpret is `unreachable`, `401` is
- * `unauthorized`, `426` is `outdated`, `410` on a pull is `gone`. A
- * `400` (the envelope was refused) is reported as `ok` with every event
- * `retryable`, so the outbox's retry budget — not an endless silent
- * loop — decides what happens to a request this build cannot form.
+ * `unauthorized`, `403` is `forbidden`, `426` is `outdated`, `410` on a
+ * pull is `gone`. A `400` (the envelope was refused) is reported as `ok`
+ * with every event `retryable`, so the outbox's retry budget — not an
+ * endless silent loop — decides what happens to a request this build
+ * cannot form.
  */
 export function createHttpSyncGateway(
-  options: HttpSyncGatewayOptions = {},
+  options: HttpSyncGatewayOptions,
 ): SyncGateway {
   const origin = options.origin ?? defaultOrigin();
   const doFetch: FetchLike =
     options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const openSocket = options.webSocket ?? defaultWebSocketFactory;
   const version = String(options.protocolVersion ?? SYNC_PROTOCOL_VERSION);
+  const headers = {
+    [SYNC_PROTOCOL_HEADER]: version,
+    [SYNC_WORKSPACE_HEADER]: options.workspaceId,
+  };
 
   return {
     push: async (events) => {
@@ -72,16 +83,14 @@ export function createHttpSyncGateway(
       try {
         response = await doFetch(`${origin}/sync/push`, {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            [SYNC_PROTOCOL_HEADER]: version,
-          },
+          headers: { "content-type": "application/json", ...headers },
           body: JSON.stringify({ events: events.map(toWireEvent) }),
         });
       } catch (cause) {
         return { kind: "unreachable", cause };
       }
       if (response.status === 401) return { kind: "unauthorized" };
+      if (response.status === 403) return { kind: "forbidden" };
       if (response.status === 426) return { kind: "outdated" };
       if (response.status === 400) {
         return {
@@ -115,12 +124,13 @@ export function createHttpSyncGateway(
       try {
         response = await doFetch(`${origin}/sync/pull?${query}`, {
           method: "GET",
-          headers: { [SYNC_PROTOCOL_HEADER]: version },
+          headers,
         });
       } catch (cause) {
         return { kind: "unreachable", cause };
       }
       if (response.status === 401) return { kind: "unauthorized" };
+      if (response.status === 403) return { kind: "forbidden" };
       if (response.status === 426) return { kind: "outdated" };
       if (response.status === 410) return { kind: "gone" };
       if (!response.ok) {
@@ -134,7 +144,11 @@ export function createHttpSyncGateway(
     },
 
     subscribe: (handlers: SubscribeHandlers): SyncSubscription => {
-      const url = `${toWebSocketOrigin(origin)}/sync/ws?${SYNC_PROTOCOL_QUERY}=${version}`;
+      const query = new URLSearchParams({
+        [SYNC_PROTOCOL_QUERY]: version,
+        [SYNC_WORKSPACE_QUERY]: options.workspaceId,
+      });
+      const url = `${toWebSocketOrigin(origin)}/sync/ws?${query}`;
       let closed = false;
       const closeOnce = (): void => {
         if (closed) return;

@@ -26,8 +26,6 @@ import { createWebLocksLeaderLock } from "@/sync/webLocksLeaderLock";
 import { createTodoActions, type TodoActions } from "./todoActions";
 import { createTodoStore, type TodoStore } from "./todoCollection";
 
-export const DEFAULT_WORKSPACE_ID = "default";
-
 export type SyncControls = Readonly<{
   status: SyncStatusStore;
   /** Wake the relay (e.g. on the `online` event). */
@@ -58,7 +56,12 @@ export type AppRuntime = Readonly<{
 }>;
 
 export type BootstrapRuntimeOptions = Readonly<{
-  workspaceId?: string;
+  /**
+   * Names the workspace database to open (`spa-template:<workspaceId>`).
+   * The gateway carries the same id to the server; the two are one value
+   * in the app and only differ in tests that fake several browsers.
+   */
+  workspaceId: string;
   onVersionChange?: () => void;
   logger?: Logger;
   gateway?: SyncGateway;
@@ -76,12 +79,15 @@ export type BootstrapRuntimeOptions = Readonly<{
  * hydrates from the local store, then join the tab channel and queue for
  * leadership. A first start that cannot reach the server proceeds with
  * an empty store; the leader bootstraps once the server is reachable.
+ * A first start the server refuses (`401` / `403`) also proceeds with an
+ * empty store and reports it in the status, so the route guard can send
+ * the user to sign in or pick another workspace.
  */
 export async function bootstrapRuntime(
-  options: BootstrapRuntimeOptions = {},
+  options: BootstrapRuntimeOptions,
 ): Promise<AppRuntime> {
   requestPersistentStorage();
-  const workspaceId = options.workspaceId ?? DEFAULT_WORKSPACE_ID;
+  const { workspaceId } = options;
   const gateway = options.gateway ?? UnreachableSyncGateway;
 
   // The unit of work kicks the relay after every commit; the runner that
@@ -179,7 +185,7 @@ export async function bootstrapRuntime(
 }
 
 function initialState(
-  outcome: "done" | "unreachable" | "unauthorized" | "outdated",
+  outcome: "done" | "unreachable" | "unauthorized" | "forbidden" | "outdated",
 ): SyncState {
   switch (outcome) {
     case "done":
@@ -187,6 +193,7 @@ function initialState(
     case "unreachable":
       return "offline";
     case "unauthorized":
+    case "forbidden":
     case "outdated":
       return outcome;
   }

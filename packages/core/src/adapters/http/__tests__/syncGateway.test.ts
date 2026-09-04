@@ -3,7 +3,10 @@ import { type TodoEvent, TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it, vi } from "vitest";
 import { FakeIdGenerator } from "../../../application/__tests__/fakes";
-import { SYNC_PROTOCOL_HEADER } from "../../../application/sync/wire";
+import {
+  SYNC_PROTOCOL_HEADER,
+  SYNC_WORKSPACE_HEADER,
+} from "../../../application/sync/wire";
 import {
   createHttpSyncGateway,
   type FetchLike,
@@ -30,13 +33,17 @@ function gatewayAnswering(response: Response | Error) {
     return response;
   });
   return {
-    gateway: createHttpSyncGateway({ origin: "http://s", fetch }),
+    gateway: createHttpSyncGateway({
+      origin: "http://s",
+      workspaceId: "w1",
+      fetch,
+    }),
     fetch,
   };
 }
 
 describe("createHttpSyncGateway: push", () => {
-  it("sends the wire envelope with the protocol header and maps the results", async () => {
+  it("sends the wire envelope with the protocol and workspace headers and maps the results", async () => {
     const { gateway, fetch } = gatewayAnswering(
       json(200, {
         results: [
@@ -58,9 +65,9 @@ describe("createHttpSyncGateway: push", () => {
     if (init === undefined) throw new Error("no request init");
     expect(url).toBe("http://s/sync/push");
     expect(init.method).toBe("POST");
-    expect((init.headers as Record<string, string>)[SYNC_PROTOCOL_HEADER]).toBe(
-      "1",
-    );
+    const headers = init.headers as Record<string, string>;
+    expect(headers[SYNC_PROTOCOL_HEADER]).toBe("2");
+    expect(headers[SYNC_WORKSPACE_HEADER]).toBe("w1");
     expect(JSON.parse(String(init.body))).toEqual({
       events: [
         {
@@ -87,6 +94,7 @@ describe("createHttpSyncGateway: push", () => {
 
   it.each([
     ["401", json(401, {}), { kind: "unauthorized" }],
+    ["403", json(403, {}), { kind: "forbidden" }],
     ["426", json(426, {}), { kind: "outdated" }],
   ])("maps %s", async (_label, response, expected) => {
     const { gateway } = gatewayAnswering(response);
@@ -126,6 +134,10 @@ describe("createHttpSyncGateway: pull", () => {
     expect(fetch.mock.calls[0]?.[0]).toBe(
       "http://s/sync/pull?since=3&limit=50",
     );
+    const pullHeaders = fetch.mock.calls[0]?.[1]?.headers as
+      | Record<string, string>
+      | undefined;
+    expect(pullHeaders?.[SYNC_WORKSPACE_HEADER]).toBe("w1");
     expect(outcome).toEqual({
       kind: "ok",
       changes: [],
@@ -137,6 +149,7 @@ describe("createHttpSyncGateway: pull", () => {
   it.each([
     ["410", json(410, {}), "gone"],
     ["401", json(401, {}), "unauthorized"],
+    ["403", json(403, {}), "forbidden"],
     ["426", json(426, {}), "outdated"],
     ["network", new TypeError("offline"), "unreachable"],
   ])("maps %s", async (_label, response, kind) => {
@@ -171,6 +184,7 @@ describe("createHttpSyncGateway: subscribe", () => {
   it("dispatches ready / change frames and closes once", () => {
     const gateway = createHttpSyncGateway({
       origin: "https://s",
+      workspaceId: "w1",
       webSocket: (url) => new FakeSocket(url),
     });
     const onReady = vi.fn();
@@ -181,7 +195,7 @@ describe("createHttpSyncGateway: subscribe", () => {
     const socket = FakeSocket.last;
     if (socket === null) throw new Error("no socket");
 
-    expect(socket.url).toBe("wss://s/sync/ws?protocol=1");
+    expect(socket.url).toBe("wss://s/sync/ws?protocol=2&workspace=w1");
     socket.fire("message", { data: JSON.stringify({ type: "ready" }) });
     socket.fire("message", { data: "not json" });
     socket.fire("message", { data: JSON.stringify({ type: "unknown" }) });
@@ -210,6 +224,7 @@ describe("createHttpSyncGateway: subscribe", () => {
   it("closes the subscription when the socket cannot be created", async () => {
     const gateway = createHttpSyncGateway({
       origin: "http://s",
+      workspaceId: "w1",
       webSocket: () => {
         throw new Error("no WebSocket here");
       },

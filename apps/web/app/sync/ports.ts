@@ -8,15 +8,24 @@ import { z } from "zod";
  *   attempted yet). The outbox keeps accumulating; nothing is lost.
  * - `unauthorized` — the server answered 401. Relaying stops until the
  *   user signs in again.
+ * - `forbidden` — the server answered 403: the session is fine but the
+ *   user is no longer a member of this workspace. Relaying stops until
+ *   another workspace is chosen.
  * - `outdated` — the server answered 426 (protocol mismatch). Relaying
  *   stops until this build has been reloaded.
  */
-export type SyncState = "online" | "offline" | "unauthorized" | "outdated";
+export type SyncState =
+  | "online"
+  | "offline"
+  | "unauthorized"
+  | "forbidden"
+  | "outdated";
 
 export const syncStateSchema = z.enum([
   "online",
   "offline",
   "unauthorized",
+  "forbidden",
   "outdated",
 ]);
 

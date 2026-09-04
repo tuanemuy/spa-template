@@ -12,6 +12,7 @@ export type BootstrapOutcome =
   | { readonly kind: "done"; readonly cursor: number }
   | { readonly kind: "unreachable"; readonly cause: unknown }
   | { readonly kind: "unauthorized" }
+  | { readonly kind: "forbidden" }
   | { readonly kind: "outdated" };
 
 export type BootstrapOptions = Readonly<{
@@ -52,6 +53,7 @@ export async function bootstrap(
       case "unreachable":
         return { kind: "unreachable", cause: page.cause };
       case "unauthorized":
+      case "forbidden":
       case "outdated":
         return { kind: page.kind };
       case "gone":

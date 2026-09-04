@@ -61,9 +61,9 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 
 | harness | gives you |
 | --- | --- |
-| `adapters/libsql/__tests__/helpers.ts` → `createTestDatabase()` | a migrated temp-file libSQL database and `close()` that deletes the files; the sync-store and `applyPushedEvent` suites wire a `SyncServerContainer` over it |
+| `adapters/libsql/__tests__/helpers.ts` → `createTestDatabase()` / `seedWorkspace()` | a migrated temp-file libSQL database and `close()` that deletes the files; the sync-store and `applyPushedEvent` suites wire a `SyncServerContainer` over it. `seedWorkspace({ id, members })` inserts the `organization` / `user` / `member` rows Better Auth would, so `todos.workspace_id` and membership checks have something to point at under `PRAGMA foreign_keys = ON` |
 | `adapters/indexeddb/__tests__/helpers.ts` → `createTestContainer()` / `setupTestContainer()` | a `BrowserContainer` over a uniquely named `fake-indexeddb` database, plus `readTodoRows` / `readOutboxRows` for raw-row assertions. The usecase and relay-worker suites under `application/` use this one too |
-| `apps/sync-server/src/testing/testServer.ts` → `createTestSyncServer()` | a real sync app over a temp libSQL file, WebSocket route stubbed to 404 (tests that need a socket start `serve` themselves) |
+| `apps/sync-server/src/testing/testServer.ts` → `createTestSyncServer()` | a real sync app over a temp libSQL file with `seedWorkspace` on the handle, identity from `X-Test-User`, membership from the database, no Better Auth, WebSocket route stubbed to 404 (tests that need a socket start `serve` themselves) |
 | `apps/web/app/store/runtime.ts` → `bootstrapRuntime(options)` | a whole browser runtime with the gateway, lock, channel and visibility injected — the entry point for two-tab and round-trip tests |
 
 ## What each area pins
@@ -74,10 +74,12 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 | outbox contract | `application/ports/__tests__/outboxRepository.contract.ts` | see above |
 | unit of work | `adapters/indexeddb/__tests__/unitOfWork.integration.test.ts` | a throw aborts, leaving nothing in `todos` or `outbox`; outbox `seq` is insertion order |
 | relay | `application/workers/__tests__/eventRelayWorker.integration.test.ts` | claim / finalize, the four `EventDispatchOutcome`s, `onFinalized` |
-| server apply | `application/sync/__tests__/applyPushedEvent*.test.ts` | commutativity, LWW, delete precedence, same-batch ordering, `ConflictError` → `retryable` |
+| server apply | `application/sync/__tests__/applyPushedEvent*.test.ts` | commutativity, LWW, delete precedence, same-batch ordering, `ConflictError` → `retryable`, another workspace's aggregate is unreachable and its snapshot never leaks |
+| workspace scoping | `adapters/libsql/__tests__/syncStore.integration.test.ts` | rows partition by workspace while `seq` stays global, a foreign write is a `ConflictError` |
+| session hint | `apps/web/app/auth/__tests__/sessionHint.test.ts` | round trip, anything off-shape reads as `null`, a throwing storage never throws out |
 | replica apply | `application/sync/__tests__/applyRemoteChange.integration.test.ts` | `seq < syncSeq` ignored, an echo leaves pending intact, a rollback does not advance the cursor |
 | catch-up | `application/sync/__tests__/{bootstrap,downlink}.integration.test.ts` | offline first start, `410` → re-bootstrap with the outbox preserved, subscribe-then-pull loses nothing |
-| server HTTP | `apps/sync-server/src/__tests__/` | subscriber registration vs. commit races, `426`, static cache headers, real sockets |
+| server HTTP | `apps/sync-server/src/__tests__/` | subscriber registration vs. commit races, `426` / `400` / `401` / `403`, pull and hub partitioned by workspace, static cache headers, real sockets with and without identity |
 | tab coordination | `apps/web/app/{store,sync}/__tests__/` | two-tab propagation, leadership handoff, halting on `401` / `426`, logout refusal |
 | round trip | `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts` | two browsers converging, quarantine and rollback, syncing after being offline |
 | keyboard / palette | `apps/web/app/{commands,components}/__tests__/` | chord matching and priority, suppression while typing, context-dependent palette entries |

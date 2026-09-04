@@ -10,60 +10,130 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as TodoRouteRouteImport } from './routes/todo/route'
-import { Route as TodoIndexRouteImport } from './routes/todo/index'
-import { Route as TodoAboutRouteImport } from './routes/todo/about'
+import { Route as AuthedRouteImport } from './routes/_authed'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as WorkspacesRouteImport } from './routes/workspaces'
+import { Route as AuthedTodoRouteRouteImport } from './routes/_authed/todo/route'
+import { Route as InviteIdRouteImport } from './routes/invite.$id'
+import { Route as AuthedTodoIndexRouteImport } from './routes/_authed/todo/index'
+import { Route as AuthedTodoAboutRouteImport } from './routes/_authed/todo/about'
+import { Route as AuthedTodoMembersRouteImport } from './routes/_authed/todo/members'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const TodoRouteRoute = TodoRouteRouteImport.update({
-  id: '/todo',
-  path: '/todo',
+const AuthedRoute = AuthedRouteImport.update({
+  id: '/_authed',
   getParentRoute: () => rootRouteImport,
 } as any)
-const TodoIndexRoute = TodoIndexRouteImport.update({
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const WorkspacesRoute = WorkspacesRouteImport.update({
+  id: '/workspaces',
+  path: '/workspaces',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthedTodoRouteRoute = AuthedTodoRouteRouteImport.update({
+  id: '/todo',
+  path: '/todo',
+  getParentRoute: () => AuthedRoute,
+} as any)
+const InviteIdRoute = InviteIdRouteImport.update({
+  id: '/invite/$id',
+  path: '/invite/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthedTodoIndexRoute = AuthedTodoIndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => TodoRouteRoute,
+  getParentRoute: () => AuthedTodoRouteRoute,
 } as any)
-const TodoAboutRoute = TodoAboutRouteImport.update({
+const AuthedTodoAboutRoute = AuthedTodoAboutRouteImport.update({
   id: '/about',
   path: '/about',
-  getParentRoute: () => TodoRouteRoute,
+  getParentRoute: () => AuthedTodoRouteRoute,
+} as any)
+const AuthedTodoMembersRoute = AuthedTodoMembersRouteImport.update({
+  id: '/members',
+  path: '/members',
+  getParentRoute: () => AuthedTodoRouteRoute,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/todo': typeof TodoRouteRouteWithChildren
-  '/todo/about': typeof TodoAboutRoute
-  '/todo/': typeof TodoIndexRoute
+  '/login': typeof LoginRoute
+  '/workspaces': typeof WorkspacesRoute
+  '/todo': typeof AuthedTodoRouteRouteWithChildren
+  '/invite/$id': typeof InviteIdRoute
+  '/todo/about': typeof AuthedTodoAboutRoute
+  '/todo/members': typeof AuthedTodoMembersRoute
+  '/todo/': typeof AuthedTodoIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/todo/about': typeof TodoAboutRoute
-  '/todo': typeof TodoIndexRoute
+  '/login': typeof LoginRoute
+  '/workspaces': typeof WorkspacesRoute
+  '/invite/$id': typeof InviteIdRoute
+  '/todo/about': typeof AuthedTodoAboutRoute
+  '/todo/members': typeof AuthedTodoMembersRoute
+  '/todo': typeof AuthedTodoIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/todo': typeof TodoRouteRouteWithChildren
-  '/todo/about': typeof TodoAboutRoute
-  '/todo/': typeof TodoIndexRoute
+  '/_authed': typeof AuthedRouteWithChildren
+  '/login': typeof LoginRoute
+  '/workspaces': typeof WorkspacesRoute
+  '/_authed/todo': typeof AuthedTodoRouteRouteWithChildren
+  '/invite/$id': typeof InviteIdRoute
+  '/_authed/todo/about': typeof AuthedTodoAboutRoute
+  '/_authed/todo/members': typeof AuthedTodoMembersRoute
+  '/_authed/todo/': typeof AuthedTodoIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/todo' | '/todo/about' | '/todo/'
+  fullPaths:
+    | '/'
+    | '/login'
+    | '/workspaces'
+    | '/todo'
+    | '/invite/$id'
+    | '/todo/about'
+    | '/todo/members'
+    | '/todo/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/todo/about' | '/todo'
-  id: '__root__' | '/' | '/todo' | '/todo/about' | '/todo/'
+  to:
+    | '/'
+    | '/login'
+    | '/workspaces'
+    | '/invite/$id'
+    | '/todo/about'
+    | '/todo/members'
+    | '/todo'
+  id:
+    | '__root__'
+    | '/'
+    | '/_authed'
+    | '/login'
+    | '/workspaces'
+    | '/_authed/todo'
+    | '/invite/$id'
+    | '/_authed/todo/about'
+    | '/_authed/todo/members'
+    | '/_authed/todo/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  TodoRouteRoute: typeof TodoRouteRouteWithChildren
+  AuthedRoute: typeof AuthedRouteWithChildren
+  LoginRoute: typeof LoginRoute
+  WorkspacesRoute: typeof WorkspacesRoute
+  InviteIdRoute: typeof InviteIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -75,47 +145,98 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/todo': {
-      id: '/todo'
-      path: '/todo'
-      fullPath: '/todo'
-      preLoaderRoute: typeof TodoRouteRouteImport
+    '/_authed': {
+      id: '/_authed'
+      path: ''
+      fullPath: '/'
+      preLoaderRoute: typeof AuthedRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/todo/': {
-      id: '/todo/'
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/workspaces': {
+      id: '/workspaces'
+      path: '/workspaces'
+      fullPath: '/workspaces'
+      preLoaderRoute: typeof WorkspacesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authed/todo': {
+      id: '/_authed/todo'
+      path: '/todo'
+      fullPath: '/todo'
+      preLoaderRoute: typeof AuthedTodoRouteRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/invite/$id': {
+      id: '/invite/$id'
+      path: '/invite/$id'
+      fullPath: '/invite/$id'
+      preLoaderRoute: typeof InviteIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authed/todo/': {
+      id: '/_authed/todo/'
       path: '/'
       fullPath: '/todo/'
-      preLoaderRoute: typeof TodoIndexRouteImport
-      parentRoute: typeof TodoRouteRoute
+      preLoaderRoute: typeof AuthedTodoIndexRouteImport
+      parentRoute: typeof AuthedTodoRouteRoute
     }
-    '/todo/about': {
-      id: '/todo/about'
+    '/_authed/todo/about': {
+      id: '/_authed/todo/about'
       path: '/about'
       fullPath: '/todo/about'
-      preLoaderRoute: typeof TodoAboutRouteImport
-      parentRoute: typeof TodoRouteRoute
+      preLoaderRoute: typeof AuthedTodoAboutRouteImport
+      parentRoute: typeof AuthedTodoRouteRoute
+    }
+    '/_authed/todo/members': {
+      id: '/_authed/todo/members'
+      path: '/members'
+      fullPath: '/todo/members'
+      preLoaderRoute: typeof AuthedTodoMembersRouteImport
+      parentRoute: typeof AuthedTodoRouteRoute
     }
   }
 }
 
-interface TodoRouteRouteChildren {
-  TodoAboutRoute: typeof TodoAboutRoute
-  TodoIndexRoute: typeof TodoIndexRoute
+interface AuthedTodoRouteRouteChildren {
+  AuthedTodoAboutRoute: typeof AuthedTodoAboutRoute
+  AuthedTodoMembersRoute: typeof AuthedTodoMembersRoute
+  AuthedTodoIndexRoute: typeof AuthedTodoIndexRoute
 }
 
-const TodoRouteRouteChildren: TodoRouteRouteChildren = {
-  TodoAboutRoute: TodoAboutRoute,
-  TodoIndexRoute: TodoIndexRoute,
+const AuthedTodoRouteRouteChildren: AuthedTodoRouteRouteChildren = {
+  AuthedTodoAboutRoute: AuthedTodoAboutRoute,
+  AuthedTodoMembersRoute: AuthedTodoMembersRoute,
+  AuthedTodoIndexRoute: AuthedTodoIndexRoute,
 }
 
-const TodoRouteRouteWithChildren = TodoRouteRoute._addFileChildren(
-  TodoRouteRouteChildren,
+const AuthedTodoRouteRouteWithChildren = AuthedTodoRouteRoute._addFileChildren(
+  AuthedTodoRouteRouteChildren,
 )
+
+interface AuthedRouteChildren {
+  AuthedTodoRouteRoute: typeof AuthedTodoRouteRouteWithChildren
+}
+
+const AuthedRouteChildren: AuthedRouteChildren = {
+  AuthedTodoRouteRoute: AuthedTodoRouteRouteWithChildren,
+}
+
+const AuthedRouteWithChildren =
+  AuthedRoute._addFileChildren(AuthedRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  TodoRouteRoute: TodoRouteRouteWithChildren,
+  AuthedRoute: AuthedRouteWithChildren,
+  LoginRoute: LoginRoute,
+  WorkspacesRoute: WorkspacesRoute,
+  InviteIdRoute: InviteIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

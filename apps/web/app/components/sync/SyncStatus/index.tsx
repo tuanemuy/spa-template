@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { useAppUpdate } from "@/pwa/context";
 import { useRuntime } from "@/store/context";
 import type { SyncState } from "@/sync/ports";
@@ -7,6 +8,7 @@ const STATE_LABEL: Record<SyncState, string> = {
   online: "オンライン",
   offline: "オフライン",
   unauthorized: "再ログインが必要",
+  forbidden: "このワークスペースにアクセスできません",
   outdated: "新しいバージョンがあります",
 };
 
@@ -31,6 +33,16 @@ export function SyncStatus() {
         <button type="button" onClick={() => void update.reload()}>
           更新して再読み込み
         </button>
+      ) : null}
+      {status.state === "unauthorized" ? (
+        <Link to="/login" search={{ redirect: "/todo" }}>
+          ログイン
+        </Link>
+      ) : null}
+      {status.state === "forbidden" ? (
+        <Link to="/workspaces" search={{ reason: "forbidden" }}>
+          ワークスペースを選び直す
+        </Link>
       ) : null}
     </div>
   );

@@ -25,13 +25,15 @@ export type PushResult =
 /**
  * Whole-request outcome of a push. The transport-level variants are
  * deliberately not per-event: the request as a whole either reached the
- * server or it did not, and `unauthorized` / `outdated` are properties of
- * this client, not of any event.
+ * server or it did not, and `unauthorized` (no session), `forbidden`
+ * (not a member of this workspace) and `outdated` are properties of this
+ * client, not of any event.
  */
 export type PushOutcome =
   | { readonly kind: "ok"; readonly results: readonly PushResult[] }
   | { readonly kind: "unreachable"; readonly cause: unknown }
   | { readonly kind: "unauthorized" }
+  | { readonly kind: "forbidden" }
   | { readonly kind: "outdated" };
 
 export type PullArgs = Readonly<{
@@ -55,6 +57,7 @@ export type PullOutcome =
   | { readonly kind: "gone" }
   | { readonly kind: "unreachable"; readonly cause: unknown }
   | { readonly kind: "unauthorized" }
+  | { readonly kind: "forbidden" }
   | { readonly kind: "outdated" };
 
 export type SubscribeHandlers = Readonly<{

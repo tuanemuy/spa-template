@@ -1,5 +1,6 @@
 import { serveStatic } from "@hono/node-server/serve-static";
 import type { SyncServerContainer } from "@repo/core/application/di/types";
+import type { Actor } from "@repo/core/application/sync/actor";
 import {
   createPushApplier,
   toPushResult,
@@ -11,14 +12,39 @@ import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_QUERY,
   SYNC_PROTOCOL_VERSION,
+  SYNC_WORKSPACE_HEADER,
+  SYNC_WORKSPACE_QUERY,
+  workspaceIdSchema,
 } from "@repo/core/application/sync/wire";
 import { Hono } from "hono";
 import type { UpgradeWebSocket } from "hono/ws";
+import {
+  AUTH_BASE_PATH,
+  type Authenticate,
+  type SocialProviderId,
+} from "./auth";
 import type { ChangeHub } from "./changeHub";
+
+declare module "hono" {
+  interface ContextVariableMap {
+    /** Set by the `/sync/*` guard; every sync handler runs on its behalf. */
+    actor: Actor;
+  }
+}
+
+/** What the app needs from Better Auth; injected so tests can leave it out. */
+export type AuthEndpoints = Readonly<{
+  handler: (request: Request) => Promise<Response>;
+  socialProviders: readonly SocialProviderId[];
+}>;
 
 export type SyncAppDeps = Readonly<{
   container: SyncServerContainer;
   hub: ChangeHub;
+  /** Resolves the caller of a `/sync/*` request; a fake in tests. */
+  authenticate: Authenticate;
+  /** Better Auth, mounted at `/api/auth/*`; omitted in tests. */
+  auth?: AuthEndpoints;
   /**
    * Runtime-specific WebSocket upgrade (`@hono/node-server`'s in
    * production). Injected so the app can be exercised through
@@ -30,9 +56,15 @@ export type SyncAppDeps = Readonly<{
 }>;
 
 /**
- * The sync server's HTTP surface. Three endpoints under `/sync`, all
- * behind the protocol-version guard, plus optional static serving of the
- * SPA with an `index.html` fallback for client-side routes.
+ * The sync server's HTTP surface: Better Auth under `/api/auth`, a small
+ * `/api/auth-config` the login page reads, three endpoints under `/sync`,
+ * and optional static serving of the SPA with an `index.html` fallback
+ * for client-side routes.
+ *
+ * Every `/sync/*` request passes three guards in order — the protocol
+ * version (`426`), the workspace it names (`400` when missing), and the
+ * caller (`401` without a session, `403` when not a member) — and the
+ * handlers then run on the resolved `Actor`, never on the raw session.
  *
  * Validation is layered as the ADR prescribes: the envelope is checked
  * here (`400` refuses the whole request), each event's shape and domain
@@ -42,10 +74,19 @@ export type SyncAppDeps = Readonly<{
 export function createSyncApp(deps: SyncAppDeps): Hono {
   const { container, hub } = deps;
   const applier = createPushApplier(container, {
-    onCommitted: (change) => hub.publish(change),
+    onCommitted: (committed) => hub.publish(committed),
   });
 
   const app = new Hono();
+
+  if (deps.auth !== undefined) {
+    const { handler } = deps.auth;
+    app.all(`${AUTH_BASE_PATH}/*`, (c) => handler(c.req.raw));
+  }
+  app.get("/api/auth-config", (c) =>
+    c.json({ socialProviders: deps.auth?.socialProviders ?? [] }),
+  );
+  app.all("/api/*", (c) => c.json({ error: "NOT_FOUND" }, 404));
 
   app.use("/sync/*", async (c, next) => {
     const claimed =
@@ -56,7 +97,22 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
         426,
       );
     }
-    return next();
+    const workspace = workspaceIdSchema.safeParse(
+      c.req.header(SYNC_WORKSPACE_HEADER) ?? c.req.query(SYNC_WORKSPACE_QUERY),
+    );
+    if (!workspace.success) {
+      return c.json({ error: "MISSING_WORKSPACE" }, 400);
+    }
+    const result = await deps.authenticate(c.req.raw, workspace.data);
+    switch (result.kind) {
+      case "unauthenticated":
+        return c.json({ error: "UNAUTHENTICATED" }, 401);
+      case "forbidden":
+        return c.json({ error: "NOT_A_MEMBER" }, 403);
+      case "actor":
+        c.set("actor", result.actor);
+        return next();
+    }
   });
 
   app.post("/sync/push", async (c) => {
@@ -73,11 +129,12 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
         400,
       );
     }
+    const actor = c.get("actor");
     // Sequential on purpose: a client batches one aggregate's events in
     // the order they happened, and `created` must land before `renamed`.
     const results = [];
     for (const event of parsed.data.events) {
-      results.push(toPushResult(await applier.apply(event)));
+      results.push(toPushResult(await applier.apply(actor, event)));
     }
     return c.json({ results });
   });
@@ -90,7 +147,10 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
         400,
       );
     }
-    const result = await container.syncStore.pull(parsed.data);
+    const result = await container.syncStore.pull({
+      workspaceId: c.get("actor").workspaceId,
+      ...parsed.data,
+    });
     if (result.kind === "gone") {
       return c.json({ error: "CURSOR_TOO_OLD" }, 410);
     }
@@ -103,7 +163,8 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
 
   app.get(
     "/sync/ws",
-    deps.upgradeWebSocket(() => {
+    deps.upgradeWebSocket((c) => {
+      const { workspaceId } = c.get("actor");
       let unsubscribe: (() => void) | null = null;
       const send = (ws: { send(data: string): void }, message: ServerMessage) =>
         ws.send(JSON.stringify(message));
@@ -111,7 +172,7 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
         onOpen: (_event, ws) => {
           // Subscribe first, then say so: a client that pulls after
           // `ready` cannot miss a commit that lands in between.
-          unsubscribe = hub.subscribe((change) => {
+          unsubscribe = hub.subscribe(workspaceId, (change) => {
             try {
               send(ws, { type: "change", change });
             } catch (cause) {

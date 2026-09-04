@@ -1,7 +1,12 @@
-import { SystemError, SystemErrorCode } from "@repo/core/application/errors";
+import {
+  ConflictError,
+  SystemError,
+  SystemErrorCode,
+} from "@repo/core/application/errors";
 import type { Clock } from "@repo/core/application/ports/clock";
 import type { IdGenerator } from "@repo/core/application/ports/idGenerator";
 import type {
+  PullArgs,
   PullResult,
   StoredTodoState,
   SyncApplyContext,
@@ -96,6 +101,7 @@ async function writeCounter(
 class LibsqlSyncApplyContext implements SyncApplyContext {
   constructor(
     private readonly tx: TxExecutor,
+    private readonly workspaceId: string,
     private readonly idGenerator: IdGenerator,
     private readonly clock: Clock,
   ) {}
@@ -124,7 +130,12 @@ class LibsqlSyncApplyContext implements SyncApplyContext {
       const [row] = await this.tx
         .select()
         .from(todos)
-        .where(eq(todos.id, aggregateId))
+        .where(
+          and(
+            eq(todos.id, aggregateId),
+            eq(todos.workspaceId, this.workspaceId),
+          ),
+        )
         .limit(1);
       if (row === undefined) return null;
       return { state: rowToState(row, this.idGenerator), syncSeq: row.syncSeq };
@@ -135,11 +146,16 @@ class LibsqlSyncApplyContext implements SyncApplyContext {
     return mapDbError("Failed to write aggregate", async () => {
       const seq = (await readCounter(this.tx, SYNC_STATE_SEQ)) + 1;
       await writeCounter(this.tx, SYNC_STATE_SEQ, seq);
+      const scoped = and(
+        eq(todos.id, state.id),
+        eq(todos.workspaceId, this.workspaceId),
+      );
       if (TodoState.isTombstone(state)) {
-        await this.tx
+        const result = await this.tx
           .update(todos)
           .set({ deletedAt: state.deletedAt, syncSeq: seq })
-          .where(eq(todos.id, state.id));
+          .where(scoped);
+        if (result.rowsAffected === 0) throw foreignAggregate(state.id);
         return seq;
       }
       const values = {
@@ -150,13 +166,32 @@ class LibsqlSyncApplyContext implements SyncApplyContext {
         deletedAt: null,
         syncSeq: seq,
       };
-      await this.tx
+      // The upsert only applies to a row of this workspace; a conflict on
+      // an id owned by another workspace changes nothing and is refused.
+      const result = await this.tx
         .insert(todos)
-        .values({ id: state.id, createdAt: state.createdAt, ...values })
-        .onConflictDoUpdate({ target: todos.id, set: values });
+        .values({
+          id: state.id,
+          workspaceId: this.workspaceId,
+          createdAt: state.createdAt,
+          ...values,
+        })
+        .onConflictDoUpdate({
+          target: todos.id,
+          set: values,
+          setWhere: eq(todos.workspaceId, this.workspaceId),
+        });
+      if (result.rowsAffected === 0) throw foreignAggregate(state.id);
       return seq;
     });
   }
+}
+
+function foreignAggregate(aggregateId: string): ConflictError {
+  return new ConflictError(
+    "AGGREGATE_FOREIGN",
+    `Aggregate ${aggregateId} belongs to another workspace`,
+  );
 }
 
 /**
@@ -173,30 +208,45 @@ export class LibsqlSyncStore implements SyncStore {
     private readonly clock: Clock,
   ) {}
 
-  apply<T>(fn: (ctx: SyncApplyContext) => Promise<T>): Promise<T> {
+  apply<T>(
+    workspaceId: string,
+    fn: (ctx: SyncApplyContext) => Promise<T>,
+  ): Promise<T> {
     // Not wrapped in `mapDbError`: the callback's own errors (a
     // `BusinessRuleError` from the domain) must reach the caller as they
     // are; each context method maps its own driver failures.
     return withWriteLock(this.db, () =>
       this.db.transaction((tx) =>
-        fn(new LibsqlSyncApplyContext(tx, this.idGenerator, this.clock)),
+        fn(
+          new LibsqlSyncApplyContext(
+            tx,
+            workspaceId,
+            this.idGenerator,
+            this.clock,
+          ),
+        ),
       ),
     );
   }
 
-  findChange(aggregateId: string): Promise<SyncChange | null> {
+  findChange(
+    workspaceId: string,
+    aggregateId: string,
+  ): Promise<SyncChange | null> {
     return mapDbError("Failed to read aggregate", async () => {
       const [row] = await this.db
         .select()
         .from(todos)
-        .where(eq(todos.id, aggregateId))
+        .where(
+          and(eq(todos.id, aggregateId), eq(todos.workspaceId, workspaceId)),
+        )
         .limit(1);
       return row === undefined ? null : rowToChange(row, this.idGenerator);
     });
   }
 
-  pull(args: { since: number; limit: number }): Promise<PullResult> {
-    const { since, limit } = args;
+  pull(args: PullArgs): Promise<PullResult> {
+    const { workspaceId, since, limit } = args;
     return mapDbError("Failed to pull changes", async () => {
       const prunedSeq = await readCounter(this.db, SYNC_STATE_PRUNED_SEQ);
       if (since > 0 && since < prunedSeq) return { kind: "gone" };
@@ -205,9 +255,11 @@ export class LibsqlSyncStore implements SyncStore {
         .select()
         .from(todos)
         .where(
-          since === 0
-            ? and(gt(todos.syncSeq, since), isNull(todos.deletedAt))
-            : gt(todos.syncSeq, since),
+          and(
+            eq(todos.workspaceId, workspaceId),
+            gt(todos.syncSeq, since),
+            since === 0 ? isNull(todos.deletedAt) : undefined,
+          ),
         )
         .orderBy(asc(todos.syncSeq))
         .limit(limit + 1);

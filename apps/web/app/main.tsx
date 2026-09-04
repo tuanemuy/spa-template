@@ -3,11 +3,13 @@ import { createHttpSyncGateway } from "@repo/core/adapters/http/syncGateway";
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { SessionProvider } from "./auth/context";
+import { readSessionHint } from "./auth/sessionHint";
 import { AppUpdateProvider } from "./pwa/context";
 import { createAppUpdateStore } from "./pwa/updateStore";
 import { createRouter } from "./router";
 import { RuntimeProvider } from "./store/context";
-import { bootstrapRuntime } from "./store/runtime";
+import { type AppRuntime, bootstrapRuntime } from "./store/runtime";
 import "./styles/index.css";
 
 async function main(): Promise<void> {
@@ -19,25 +21,40 @@ async function main(): Promise<void> {
     onError: (error) => console.warn("[sw] registration failed", error),
   });
 
-  const runtime = await bootstrapRuntime({
-    // Same origin: Vite proxies `/sync` in development, the sync server
-    // serves `dist/` in production.
-    gateway: createHttpSyncGateway({ origin: window.location.origin }),
-    onVersionChange: () => {
-      window.alert(
-        "別のタブでデータベースが更新または削除されました。このタブを再読み込みしてください。",
-      );
-    },
-  });
+  // The hint — not a validated session — decides whether there is a
+  // workspace to open. With one, the app boots from IndexedDB and never
+  // waits on the network; without one, the public routes render and the
+  // login flow writes a hint before reloading.
+  const session = readSessionHint();
+  const runtime: AppRuntime | null =
+    session === null
+      ? null
+      : await bootstrapRuntime({
+          workspaceId: session.workspaceId,
+          // Same origin: Vite proxies `/sync` in development, the sync
+          // server serves `dist/` in production. The session cookie rides
+          // along; the workspace goes in a header.
+          gateway: createHttpSyncGateway({
+            origin: window.location.origin,
+            workspaceId: session.workspaceId,
+          }),
+          onVersionChange: () => {
+            window.alert(
+              "別のタブでデータベースが更新または削除されました。このタブを再読み込みしてください。",
+            );
+          },
+        });
 
-  // Leadership follows the visible tab; coming back online is a reason
-  // to retry the outbox right away instead of waiting for the poll.
-  document.addEventListener("visibilitychange", () => {
-    runtime.sync.onVisibilityChange();
-  });
-  window.addEventListener("online", () => {
-    runtime.sync.kick();
-  });
+  if (runtime !== null) {
+    // Leadership follows the visible tab; coming back online is a reason
+    // to retry the outbox right away instead of waiting for the poll.
+    document.addEventListener("visibilitychange", () => {
+      runtime.sync.onVisibilityChange();
+    });
+    window.addEventListener("online", () => {
+      runtime.sync.kick();
+    });
+  }
 
   const rootElement = document.getElementById("root");
   if (rootElement === null) {
@@ -48,9 +65,11 @@ async function main(): Promise<void> {
   createRoot(rootElement).render(
     <StrictMode>
       <AppUpdateProvider store={update}>
-        <RuntimeProvider value={runtime}>
-          <RouterProvider router={createRouter()} />
-        </RuntimeProvider>
+        <SessionProvider value={session}>
+          <RuntimeProvider value={runtime}>
+            <RouterProvider router={createRouter({ session })} />
+          </RuntimeProvider>
+        </SessionProvider>
       </AppUpdateProvider>
     </StrictMode>,
   );

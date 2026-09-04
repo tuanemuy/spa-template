@@ -98,6 +98,7 @@ export function createDownlink(deps: DownlinkDeps): Downlink {
         deps.onTransport("offline");
         return false;
       case "unauthorized":
+      case "forbidden":
       case "outdated":
         deps.onTransport(outcome.kind);
         return false;
@@ -113,6 +114,7 @@ export function createDownlink(deps: DownlinkDeps): Downlink {
           deps.onTransport("offline");
           return false;
         case "unauthorized":
+        case "forbidden":
         case "outdated":
           deps.onTransport(page.kind);
           return false;

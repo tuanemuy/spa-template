@@ -10,10 +10,17 @@ import type { SyncChange, TodoSnapshot } from "./change";
  * headers on an upgrade) and answers `426` on a mismatch; the client
  * then reports `outdated` and stops relaying until it has been reloaded
  * onto the new build.
+ *
+ * Version 2 added the workspace: every request names the workspace it
+ * acts on in `X-Sync-Workspace` (query `workspace` on the socket), and
+ * the session cookie identifies the user. The server answers `401`
+ * without a session and `403` when the user is not a member.
  */
-export const SYNC_PROTOCOL_VERSION = 1;
+export const SYNC_PROTOCOL_VERSION = 2;
 export const SYNC_PROTOCOL_HEADER = "X-Sync-Protocol";
 export const SYNC_PROTOCOL_QUERY = "protocol";
+export const SYNC_WORKSPACE_HEADER = "X-Sync-Workspace";
+export const SYNC_WORKSPACE_QUERY = "workspace";
 
 /** Envelope bounds — shape / DoS guards, not business rules. */
 export const PUSH_MAX_EVENTS = 500;
@@ -24,6 +31,9 @@ const ID_MAX_LENGTH = 64;
 const timestamp = z.number().int().nonnegative();
 const seq = z.number().int().nonnegative();
 const id = z.string().min(1).max(ID_MAX_LENGTH);
+
+/** Workspace ids are minted by the auth system; only their shape is checked here. */
+export const workspaceIdSchema = z.string().min(1).max(ID_MAX_LENGTH);
 
 export const todoSnapshotSchema = z
   .object({

@@ -1,11 +1,16 @@
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { organization } from "./authSchema";
+
+export * from "./authSchema";
 
 // Timestamps are ms-precision so they round-trip with `Date` and align
 // with the events' `occurred_at` and the UUIDv7 ordering encoded in `id`.
 // All timestamps come from the application `Clock` (no SQL defaults) so
 // fakes can freeze time deterministically.
 //
-// One row per aggregate, as the sync server holds it. A deleted todo
+// One row per aggregate, as the sync server holds it. `workspace_id`
+// partitions the rows: every read and write is scoped to the actor's
+// workspace, and an aggregate id belongs to exactly one. A deleted todo
 // stays as a tombstone (`deleted_at` set) so the server can tell a late
 // event for it apart from one for an unknown aggregate, and so `pull` can
 // tell replicas to drop it. `sync_seq` is the server-wide monotonic write
@@ -15,6 +20,9 @@ export const todos = sqliteTable(
   "todos",
   {
     id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
     title: text("title").notNull(),
     status: text("status").notNull(),
     version: integer("version").notNull().default(0),
@@ -23,7 +31,9 @@ export const todos = sqliteTable(
     deletedAt: integer("deleted_at", { mode: "timestamp_ms" }),
     syncSeq: integer("sync_seq").notNull().default(0),
   },
-  (table) => [index("idx_todos_sync_seq").on(table.syncSeq)],
+  (table) => [
+    index("idx_todos_workspace_sync_seq").on(table.workspaceId, table.syncSeq),
+  ],
 );
 
 // Applied event ids, for at-least-once deduplication of pushes.

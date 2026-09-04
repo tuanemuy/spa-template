@@ -1,17 +1,24 @@
 import {
   createTestDatabase,
+  seedWorkspace,
   type TestDatabase,
 } from "@repo/core/adapters/libsql/__tests__/helpers";
 import { createSyncServerContainer } from "@repo/core/application/di/syncServer";
 import type { SyncServerContainer } from "@repo/core/application/di/types";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeIdGenerator, FakeLogger } from "../../__tests__/fakes";
-import { createPushApplier, type PushApplier } from "../applyPushedEvent";
-import type { SyncChange } from "../change";
+import type { Actor } from "../actor";
+import {
+  type CommittedChange,
+  createPushApplier,
+  type PushApplier,
+} from "../applyPushedEvent";
 import type { WireEvent } from "../wire";
 
 const ids = new FakeIdGenerator();
 const T0 = 1_000;
+const actor: Actor = { userId: "user-a", workspaceId: "workspace-a" };
+const stranger: Actor = { userId: "user-b", workspaceId: "workspace-b" };
 
 function wire(
   type: string,
@@ -39,29 +46,34 @@ describe("applyPushedEvent (libSQL)", () => {
   let libsql: TestDatabase;
   let server: SyncServerContainer;
   let applier: PushApplier;
-  let published: SyncChange[];
+  let published: CommittedChange[];
 
   beforeEach(async () => {
     libsql = await createTestDatabase();
+    await seedWorkspace(libsql.db, { id: actor.workspaceId });
+    await seedWorkspace(libsql.db, { id: stranger.workspaceId });
     server = createSyncServerContainer({
       db: libsql.db,
       logger: new FakeLogger(),
     });
     published = [];
     applier = createPushApplier(server, {
-      onCommitted: (change) => published.push(change),
+      onCommitted: (committed) => published.push(committed),
     });
   });
   afterEach(() => libsql.close());
 
   async function push(...events: WireEvent[]) {
     const results = [];
-    for (const event of events) results.push(await applier.apply(event));
+    for (const event of events) results.push(await applier.apply(actor, event));
     return results;
   }
 
+  const findChange = (id: string, as: Actor = actor) =>
+    server.syncStore.findChange(as.workspaceId, id);
   const snapshotOf = async (id: string) =>
-    (await server.syncStore.findChange(id))?.snapshot ?? null;
+    (await findChange(id))?.snapshot ?? null;
+  const publishedSeqs = () => published.map((c) => c.change.seq);
 
   it("applies `created` → `renamed` from one batch in array order", async () => {
     const id = ids.next();
@@ -69,7 +81,8 @@ describe("applyPushedEvent (libSQL)", () => {
 
     expect(results.map((r) => r.kind)).toEqual(["applied", "applied"]);
     expect(await snapshotOf(id)).toMatchObject({ title: "b" });
-    expect(published.map((c) => c.seq)).toEqual([1, 2]);
+    expect(publishedSeqs()).toEqual([1, 2]);
+    expect(published[0]?.workspaceId).toBe(actor.workspaceId);
   });
 
   it("toggle and rename commute", async () => {
@@ -111,7 +124,7 @@ describe("applyPushedEvent (libSQL)", () => {
       "noop",
       "noop",
     ]);
-    const change = await server.syncStore.findChange(id);
+    const change = await findChange(id);
     expect(change?.snapshot).toBeNull();
     expect(change?.seq).toBe(2);
   });
@@ -134,7 +147,7 @@ describe("applyPushedEvent (libSQL)", () => {
       kind: "retryable",
       reason: "AGGREGATE_MISSING",
     });
-    expect(await server.syncStore.findChange(id)).toBeNull();
+    expect(await findChange(id)).toBeNull();
     // Not recorded as processed: the same event must succeed once
     // `created` has arrived.
     const [later] = await push(created(id), toggled(id, true));
@@ -178,7 +191,7 @@ describe("applyPushedEvent (libSQL)", () => {
         expect.stringMatching(/^validation: /),
       ],
     );
-    expect(await server.syncStore.findChange(id)).toBeNull();
+    expect(await findChange(id)).toBeNull();
     expect(published).toHaveLength(0);
   });
 
@@ -186,16 +199,38 @@ describe("applyPushedEvent (libSQL)", () => {
     const aggregates = Array.from({ length: 8 }, () => ids.next());
     await Promise.all(
       aggregates.flatMap((id) => [
-        applier.apply(created(id)),
-        applier.apply(renamed(id, "z")),
+        applier.apply(actor, created(id)),
+        applier.apply(actor, renamed(id, "z")),
       ]),
     );
 
-    expect(published.map((c) => c.seq)).toEqual(
+    expect(publishedSeqs()).toEqual(
       Array.from({ length: 16 }, (_, i) => i + 1),
     );
     for (const id of aggregates) {
       expect(await snapshotOf(id)).toMatchObject({ title: "z" });
     }
+  });
+
+  it("keeps another workspace's aggregate out of reach, and its view out of the answer", async () => {
+    const id = ids.next();
+    await push(created(id, "mine"));
+
+    // Unknown to the stranger's workspace: retryable, never rejected with
+    // a snapshot they may not see.
+    const rename = await applier.apply(stranger, renamed(id, "theirs"));
+    expect(rename).toMatchObject({
+      kind: "retryable",
+      reason: "AGGREGATE_MISSING",
+    });
+    // A `created` on a taken id cannot overwrite the row either.
+    const create = await applier.apply(stranger, created(id, "theirs"));
+    expect(create.kind).toBe("retryable");
+    const invalid = await applier.apply(stranger, renamed(id, "x".repeat(141)));
+    expect(invalid).toMatchObject({ kind: "rejected", change: null });
+
+    expect(await snapshotOf(id)).toMatchObject({ title: "mine" });
+    expect(await findChange(id, stranger)).toBeNull();
+    expect(published).toHaveLength(1);
   });
 });

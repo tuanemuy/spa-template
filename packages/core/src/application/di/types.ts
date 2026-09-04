@@ -2,6 +2,7 @@ import type { UnitOfWorkProvider } from "../execution/unitOfWork";
 import type { Clock } from "../ports/clock";
 import type { IdGenerator } from "../ports/idGenerator";
 import type { Logger } from "../ports/logger";
+import type { MembershipReader } from "../ports/membershipReader";
 import type { OutboxRepository } from "../ports/outboxRepository";
 import type { ReplicaUnitOfWorkProvider } from "../ports/replicaUnitOfWork";
 import type { SyncMetaRepository } from "../ports/syncMetaRepository";
@@ -75,8 +76,11 @@ export type BrowserContainer = RequestContainer &
 /**
  * Sync-server container. The server never runs usecases: it applies
  * pushed events through `syncStore` and serves snapshots from it.
+ * `membershipReader` is what the request boundary consults to turn a
+ * session plus a workspace id into an `Actor`.
  */
 export type SyncServerContainer = SharedDeps &
   Readonly<{
     syncStore: SyncStore;
+    membershipReader: MembershipReader;
   }>;

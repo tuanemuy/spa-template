@@ -18,6 +18,7 @@ The goal is to give you a worked example of:
 - **Optimistic actions over usecases** — `createOptimisticAction` applies the change to the collection synchronously, then runs the usecase and publishes the committed row back into the collection. A failed write rolls the row back.
 - **Hexagonal architecture + DDD** — Enforces a one-way dependency flow `domain → application → adapters → presentation`. Side effects are confined to the boundary via port / adapter separation.
 - **Outbox pattern + state-based sync** — Domain events are persisted in the same transaction as aggregate writes; the leader tab pushes them to the sync server, which applies them with the same pure `applyTodoEvent` and broadcasts one snapshot per aggregate stamped with a monotonic `sync_seq`. Replicas write the snapshot and re-fold their pending events on top, so every client converges without a conflict layer of its own.
+- **Auth and multi-user workspaces, without a network round trip on load** — Better Auth on the sync server (email + password, GitHub / Google, organizations as workspaces); the client reads a `localStorage` hint to pick the workspace database and paints from IndexedDB, and the session cookie is verified by the first sync request (`401` → sign in, `403` → pick another workspace). Every sync request runs on an `Actor` resolved from session + membership, and the store is opened per workspace.
 - **TypeScript / Biome / Vitest / fast-check** — Type checking with `tsgo`, lint and format via Biome, two-tier Vitest setup (unit / integration). The IndexedDB adapter is integration-tested in Node against `fake-indexeddb`.
 - **Structured error serialization** — Each layer carries its own `kind`-tagged serialized form; presentation composes the union structurally.
 
@@ -32,11 +33,12 @@ packages/
       ├─ adapters/    # indexeddb (browser), libsql (sync server), http (SyncGateway)
       └─ lib/         # structural primitives shared by every layer (e.g. CodedError)
 apps/
-├─ sync-server/       # @repo/sync-server — Hono sync server (push / pull / ws, serves dist/ in production)
+├─ sync-server/       # @repo/sync-server — Hono sync server (push / pull / ws, Better Auth, serves dist/ in production)
 └─ web/               # @repo/web — the Vite + TanStack Router CSR app
    └─ app/
-      ├─ main.tsx      # boot: open IndexedDB, wire the container, render
-      ├─ routes/       # TanStack Router (file-based)
+      ├─ main.tsx      # boot: read the session hint, open IndexedDB, wire the container, render
+      ├─ auth/         # Better Auth client, session hint, sign-out sequence
+      ├─ routes/       # TanStack Router (file-based); _authed/ guards on the hint
       ├─ store/        # TanStack DB collection, optimistic actions, live-query hooks
       ├─ components/
       ├─ sync/         # tab channel, leader lock, relay runner, status store
@@ -56,7 +58,7 @@ For the deeper rationale, see [`CLAUDE.md`](CLAUDE.md) and [`docs/architecture_s
 ## Runtimes
 
 - **Browser** — `apps/web` boots a `BrowserContainer` (`packages/core/src/application/di/browser.ts`) over the workspace's IndexedDB database and hydrates a TanStack DB collection from it. Every mutation runs a usecase inside one IndexedDB transaction and is applied optimistically first.
-- **Sync server** — `apps/sync-server` boots a `SyncServerContainer` over libSQL, applies pushed events one at a time (`sync_seq` assigned in the same transaction), serves snapshots on `/sync/pull`, streams commits on `/sync/ws`, and serves the built SPA. Every `/sync` endpoint requires `X-Sync-Protocol`.
+- **Sync server** — `apps/sync-server` boots a `SyncServerContainer` over libSQL, hosts Better Auth at `/api/auth/*`, applies pushed events one at a time (`sync_seq` assigned in the same transaction), serves snapshots on `/sync/pull`, streams commits on `/sync/ws`, and serves the built SPA. Every `/sync` endpoint requires `X-Sync-Protocol`, `X-Sync-Workspace` and a session whose user is a member of that workspace.
 
 ## Requirements
 

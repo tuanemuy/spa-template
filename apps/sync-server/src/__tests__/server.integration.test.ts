@@ -4,22 +4,28 @@ import {
   upgradeWebSocket,
   type WebSocketServerLike,
 } from "@hono/node-server";
-import { createHttpSyncGateway } from "@repo/core/adapters/http/syncGateway";
+import {
+  createHttpSyncGateway,
+  type HttpSyncGatewayOptions,
+} from "@repo/core/adapters/http/syncGateway";
 import { FakeIdGenerator } from "@repo/core/application/__tests__/fakes/fakeIdGenerator";
 import type { SyncChange } from "@repo/core/application/sync/change";
 import { attachEventIds, EventId } from "@repo/core/domain/common/event";
 import { type TodoEvent, TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { createSyncApp } from "../app";
 import { createChangeHub } from "../changeHub";
 import {
   createTestSyncServer,
+  TEST_USER_HEADER,
   type TestSyncServer,
 } from "../testing/testServer";
 
 const ids = new FakeIdGenerator();
+const W = "workspace-a";
+const ALICE = "alice";
 
 function eventsFor(id: string): readonly TodoEvent[] {
   const todoId = TodoId.create(id);
@@ -38,7 +44,8 @@ function eventsFor(id: string): readonly TodoEvent[] {
 
 /**
  * The real thing: `@hono/node-server` with a `ws` server on an ephemeral
- * port, talked to by the HTTP gateway over Node's global fetch / WebSocket.
+ * port, talked to by the HTTP gateway over Node's global fetch and a
+ * `ws` client. The test identity rides in a header on both.
  */
 describe("sync server over sockets", () => {
   let backing: TestSyncServer;
@@ -47,11 +54,17 @@ describe("sync server over sockets", () => {
 
   beforeEach(async () => {
     backing = await createTestSyncServer();
+    await backing.seedWorkspace({ id: W, members: [ALICE] });
     // Reuse the test database, but with a socket-capable app on top.
     const hub = createChangeHub();
     const wired = createSyncApp({
       container: backing.container,
       hub,
+      authenticate: async (request, workspaceId) => {
+        const userId = request.headers.get(TEST_USER_HEADER);
+        if (userId === null) return { kind: "unauthenticated" };
+        return { kind: "actor", actor: { userId, workspaceId } };
+      },
       upgradeWebSocket,
     });
     const wss = new WebSocketServer({ noServer: true });
@@ -75,8 +88,29 @@ describe("sync server over sockets", () => {
     backing.close();
   });
 
+  function gatewayAs(
+    userId: string | null,
+    options: Partial<HttpSyncGatewayOptions> = {},
+  ) {
+    const identity = userId === null ? {} : { [TEST_USER_HEADER]: userId };
+    return createHttpSyncGateway({
+      origin,
+      workspaceId: W,
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          headers: {
+            ...(init?.headers as Record<string, string>),
+            ...identity,
+          },
+        }),
+      webSocket: (url) => new WebSocket(url, { headers: identity }),
+      ...options,
+    });
+  }
+
   it("pushes, pulls and receives live changes over a WebSocket subscription", async () => {
-    const gateway = createHttpSyncGateway({ origin });
+    const gateway = gatewayAs(ALICE);
     const received: SyncChange[] = [];
     const ready = new Promise<void>((resolve) => {
       gateway.subscribe({
@@ -101,8 +135,23 @@ describe("sync server over sockets", () => {
     expect(page).toMatchObject({ kind: "ok", cursor: 2, hasMore: false });
   });
 
+  it("reports `unauthorized` without a session, over HTTP and on the socket", async () => {
+    const gateway = gatewayAs(null);
+    expect((await gateway.push(eventsFor(ids.next()))).kind).toBe(
+      "unauthorized",
+    );
+    expect((await gateway.pull({ since: 0 })).kind).toBe("unauthorized");
+
+    const onReady = vi.fn();
+    const closed = new Promise<void>((resolve) => {
+      gateway.subscribe({ onReady, onChange: vi.fn(), onClose: resolve });
+    });
+    await closed;
+    expect(onReady).not.toHaveBeenCalled();
+  });
+
   it("reports `outdated` on a protocol mismatch, over HTTP and on the socket", async () => {
-    const gateway = createHttpSyncGateway({ origin, protocolVersion: 0 });
+    const gateway = gatewayAs(ALICE, { protocolVersion: 0 });
     expect((await gateway.push(eventsFor(ids.next()))).kind).toBe("outdated");
     expect((await gateway.pull({ since: 0 })).kind).toBe("outdated");
 

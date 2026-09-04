@@ -1,7 +1,8 @@
-import { createRootRoute, Outlet } from "@tanstack/react-router";
+import { createRootRouteWithContext, Outlet } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import { AppFrame } from "@/components/app/AppFrame";
 import { sanitizeRouteError } from "@/presentation/errorDisplay";
+import type { RouterContext } from "@/routerContext";
 
 // Devtools stay out of the production bundle: the dynamic import is only
 // reachable when `import.meta.env.DEV` is true, so the chunk is dropped.
@@ -13,7 +14,7 @@ const RouterDevtools = import.meta.env.DEV
     )
   : null;
 
-export const Route = createRootRoute({
+export const Route = createRootRouteWithContext<RouterContext>()({
   component: RootComponent,
   errorComponent: ({ error }) => (
     <div role="alert">

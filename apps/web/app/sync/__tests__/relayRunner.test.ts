@@ -240,6 +240,34 @@ describe("createRelayRunner", () => {
     expect(shared.locks.held).toBe(false);
   });
 
+  it("halts on forbidden: the workspace is closed to this user, so nothing is retried", async () => {
+    const id = workspace();
+    const gateway = spyGateway({ kind: "forbidden" });
+    const shared = {
+      bus: createFakeTabBus(),
+      locks: createFakeLockManager(),
+      gateway,
+    };
+    const a = await openTab(id, shared);
+    await waitFor(() => a.status.get().leader, 2_000, "A to lead");
+
+    await createTodo({
+      container: a.runtime.container,
+      input: { id: a.runtime.container.idGenerator.next(), title: "x" },
+    });
+
+    await waitFor(
+      () => a.status.get().state === "forbidden",
+      2_000,
+      "forbidden",
+    );
+    await waitFor(() => !a.status.get().leader, 2_000, "A to release");
+    a.runner.kick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(gateway.push).toHaveBeenCalledTimes(1);
+    expect(shared.locks.held).toBe(false);
+  });
+
   it("halts on outdated: reports the state and releases the lock", async () => {
     const id = workspace();
     const gateway = spyGateway({ kind: "outdated" });

@@ -22,17 +22,29 @@ apps/web/
 ├── vite/preload.ts               build-only <link rel=modulepreload> / font preload
 └── app/
     ├── main.tsx                  boot: register SW → bootstrapRuntime → createRoot
-    ├── router.tsx                createRouter (preload intent, pending component)
+    ├── router.tsx                createRouter (context, preload intent, pending component)
+    ├── routerContext.ts          what beforeLoad can read: the session hint
+    ├── auth/
+    │   ├── client.ts             better-auth/react client (+ organization plugin)
+    │   ├── sessionHint.ts        the localStorage hint that decides whether to boot a workspace
+    │   ├── context.tsx           SessionProvider / useRequiredSession
+    │   ├── logout.ts             signOutEverywhere: local → hint → server
+    │   └── redirect.ts           same-origin check for ?redirect=
     ├── routes/                   file-based routes; no loaders
     │   ├── __root.tsx            AppFrame + Outlet + error / notFound components
     │   ├── index.tsx
-    │   └── todo/
+    │   ├── login.tsx             sign in / up, OAuth landing; continues into the hint's workspace
+    │   ├── workspaces.tsx        pick / create / join; writes the hint and reloads
+    │   ├── invite.$id.tsx        accept or decline an invitation
+    │   ├── _authed.tsx           guard: hint present, sync status not 401 / 403
+    │   └── _authed/todo/
     │       ├── route.tsx         parent route: the shell that survives navigation
     │       ├── index.tsx         leaf: renders TodoBoard
+    │       ├── members.tsx       members, invitations
     │       └── about.tsx
     ├── store/
     │   ├── runtime.ts            AppRuntime: container + store + actions + sync controls
-    │   ├── context.tsx           RuntimeProvider / useRuntime
+    │   ├── context.tsx           RuntimeProvider / useRuntime / useOptionalRuntime
     │   ├── todoCollection.ts     TanStack DB collection hydrated from IndexedDB
     │   ├── todoActions.ts        createOptimisticAction over the usecases
     │   ├── todoQueries.ts        live-query hooks (ids / one row / summaries)
@@ -86,17 +98,17 @@ createRoot(document.getElementById("root")!).render(
 );
 ```
 
-`bootstrapRuntime` (`store/runtime.ts`) is the whole startup sequence:
+`main.tsx` first reads the session hint (`auth/sessionHint.ts`): `{ userId, userName, workspaceId, workspaceName }` in `localStorage`, written by the login flow once a workspace was chosen. No hint → no runtime; the public routes render and the login flow ends by writing one and reloading. A hint → `bootstrapRuntime` (`store/runtime.ts`), the whole startup sequence:
 
 1. request `navigator.storage.persist()` (advisory; a refusal changes nothing),
 2. `createBrowserContainer(workspaceId)` — open `spa-template:<workspaceId>` and wire the `BrowserContainer`,
-3. if `meta.cursor` is absent, `bootstrap(container, gateway)` — pull the full snapshot; `unreachable` just starts with an empty store and status `offline`,
+3. if `meta.cursor` is absent, `bootstrap(container, gateway)` — pull the full snapshot; `unreachable` just starts with an empty store and status `offline`, `401` / `403` likewise with status `unauthorized` / `forbidden`,
 4. create the read model, the tab channel, the leader lock and the relay runner,
 5. `runner.start()` — subscribe to the channel and queue for leadership.
 
-**What decides whether the app can paint is the presence of local data (`meta.cursor`), not a validated session.** A returning user reaches step 5 without touching the network. Authentication, when added, is verified on the first sync request and surfaces as status `unauthorized`.
+**What decides whether the app can paint is the hint and the local data (`meta.cursor`), not a validated session.** A returning user reaches step 5 without touching the network. The session cookie is verified by the first sync request; `401` surfaces as status `unauthorized` and `_authed`'s `SyncGuard` navigates to `/login`, `403` as `forbidden` and to `/workspaces`. The local database is untouched in both cases — signing in again reloads into it.
 
-`AppRuntime` is what the UI sees: `{ container, todos, actions, sync, logout, close }`. It is handed down through `RuntimeProvider` and read with `useRuntime()`. Tests construct one directly with fakes (`bootstrapRuntime({ gateway, lock, channel, visibility })`), which is why every collaborator is an option.
+`AppRuntime` is what the UI sees: `{ container, todos, actions, sync, logout, close }`. It is handed down through `RuntimeProvider` (which accepts `null`) and read with `useRuntime()` under `_authed`, `useOptionalRuntime()` elsewhere. Tests construct one directly with fakes (`bootstrapRuntime({ workspaceId, gateway, lock, channel, visibility })`), which is why every collaborator but the workspace id is an option.
 
 ## The read model
 
@@ -268,8 +280,8 @@ Assuming the domain, usecases and the IndexedDB adapter already exist (see `docs
 Routes hold no data. There are no loaders, so navigation settles immediately and the router's pending component is reserved for a route that genuinely blocks.
 
 ```tsx
-// routes/todo/index.tsx — no loader: the list reads the collection's live query
-export const Route = createFileRoute("/todo/")({
+// routes/_authed/todo/index.tsx — no loader: the list reads the collection's live query
+export const Route = createFileRoute("/_authed/todo/")({
   component: TodoBoard,
   errorComponent: ({ error }) => (
     <div role="alert"><h1>エラーが発生しました</h1><pre>{sanitizeRouteError(error)}</pre></div>
@@ -277,9 +289,25 @@ export const Route = createFileRoute("/todo/")({
 });
 ```
 
-State that must survive navigation between siblings goes in the **parent route's component**, not in the leaf: `routes/todo/route.tsx` renders `TodoShell`, which owns the sidebar toggle, so `/todo` ↔ `/todo/about` keeps it open. State that must survive *every* navigation (selection, theme, palette) lives in `AppFrame`, rendered by `__root.tsx`.
+State that must survive navigation between siblings goes in the **parent route's component**, not in the leaf: `routes/_authed/todo/route.tsx` renders `TodoShell`, which owns the sidebar toggle, so `/todo` ↔ `/todo/about` keeps it open. State that must survive *every* navigation (selection, theme, palette) lives in `AppFrame`, rendered by `__root.tsx`.
 
-`validateSearch` is the other transport boundary; use it for any URL parameter a route reads.
+The pathless `_authed` layout is the auth boundary. Its `beforeLoad` reads the hint from the router context — put there by `main.tsx`, so it is a synchronous check with no network — and redirects to `/login?redirect=…` without one:
+
+```tsx
+// routes/_authed.tsx
+export const Route = createFileRoute("/_authed")({
+  beforeLoad: ({ context, location }) => {
+    if (context.session === null) {
+      throw redirect({ to: "/login", search: { redirect: location.href } });
+    }
+  },
+  component: AuthedLayout, // <SyncGuard /> + <Outlet />
+});
+```
+
+Pages that must talk to the server before a workspace exists (`/workspaces`, `/invite/$id`) wrap their content in `SignedIn`, which asks Better Auth for the session and bounces to `/login` otherwise. Every path out of the login flow ends the same way — `writeSessionHint(...)` then `window.location.assign(...)` — so there is exactly one boot path and the runtime is never created twice in a page.
+
+`validateSearch` is the other transport boundary; use it for any URL parameter a route reads. `/login` and `/workspaces` validate `redirect` there and additionally pass it through `safeRedirect` before navigating: only a same-origin path is honoured.
 
 The three loading fallbacks, and what each is for:
 
@@ -303,13 +331,14 @@ Every tab subscribes to the `TabChannel` and queues for the `LeaderLock`; only t
 | `handoff` | a tab that just became visible | a hidden leader releases the lock after its tick |
 | `resync` | the leader, after a bootstrap | re-hydrate everything (`todos.reload`) |
 
-The runner's loop is worth reading once (`sync/relayRunner.ts`): acquire the lock → tick (`processOutboxEvents` → `SyncGateway.push` → `finalize`; connect the downlink or catch up; prune on a slow timer; publish status) → wait for a kick or the poll interval. `unauthorized` / `outdated` halt the loop and release the lock; the next tab to take it hits the same wall on its first push, so a stale build cannot keep hammering the server.
+The runner's loop is worth reading once (`sync/relayRunner.ts`): acquire the lock → tick (`processOutboxEvents` → `SyncGateway.push` → `finalize`; connect the downlink or catch up; prune on a slow timer; publish status) → wait for a kick or the poll interval. `unauthorized` / `forbidden` / `outdated` halt the loop and release the lock; the next tab to take it hits the same wall on its first push, so a stale build cannot keep hammering the server.
 
 ### Surfacing sync in the UI
 
 - `SyncStatus` reads the status store (`useSyncStatus`) and shows state, pending count, and whether this tab leads. On `outdated` it offers `update.reload()` — a plain reload would be served the precached, still-outdated shell.
 - `QuarantinePanel` lists aggregates the relay gave up on, with retry (`requeueQuarantined`) and discard (`discardQuarantined`). Both can run from any tab and kick the leader afterwards to republish status.
-- `logout()` refuses while anything is unsynced and returns `{ kind: "unsynced", pending, quarantined }`; the caller confirms and re-calls with `{ discardUnsynced: true }`, which deletes the workspace database.
+- `SyncStatus` also links out of the two dead ends: `unauthorized` → `/login`, `forbidden` → `/workspaces`.
+- `logout()` refuses while anything is unsynced and returns `{ kind: "unsynced", pending, quarantined }`; the caller confirms and re-calls with `{ discardUnsynced: true }`, which deletes the workspace database. The UI goes through `signOutEverywhere` (`auth/logout.ts`), which runs that first, then clears the hint, then ends the server session best-effort, and the caller reloads into `/login`.
 
 ## Commands and the palette
 

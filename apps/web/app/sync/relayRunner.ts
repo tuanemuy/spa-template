@@ -70,7 +70,7 @@ type LoopExit = "stopped" | "handoff" | "halted" | "lost";
  * downlink (subscription + catch-up pulls) open, and publishes `status`.
  * A tick runs right after acquiring the lock, on every `kick`, and on a
  * fallback poll; while the subscription is down, each tick also pulls.
- * `unauthorized` / `outdated` halt the loop and release the lock; a
+ * `unauthorized` / `forbidden` / `outdated` halt the loop and release the lock; a
  * hidden leader that receives a `handoff` finishes its tick, releases,
  * and re-queues behind the visible tab.
  *
@@ -104,11 +104,14 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
     transport = state;
   };
 
-  // `unauthorized` / `outdated` are properties of this client, not of a
-  // request: nothing will succeed until the user signs in again or the
-  // build is reloaded, so the loop stops instead of retrying.
+  // `unauthorized` / `forbidden` / `outdated` are properties of this
+  // client, not of a request: nothing will succeed until the user signs
+  // in again, picks another workspace, or reloads the build, so the loop
+  // stops instead of retrying.
   const halted = (): boolean =>
-    transport === "unauthorized" || transport === "outdated";
+    transport === "unauthorized" ||
+    transport === "forbidden" ||
+    transport === "outdated";
 
   const announceChanged = (aggregateIds: readonly string[]): void => {
     if (aggregateIds.length === 0) return;

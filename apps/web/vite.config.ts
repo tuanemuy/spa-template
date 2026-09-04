@@ -76,6 +76,11 @@ export default defineConfig({
         target: SYNC_SERVER_URL,
         ws: true,
       },
+      // Better Auth (`/api/auth/*`) and `/api/auth-config` live on the
+      // sync server too; same origin keeps the session cookie first-party.
+      "/api": {
+        target: SYNC_SERVER_URL,
+      },
     },
   },
 });

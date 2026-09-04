@@ -1,10 +1,12 @@
 import { createRouter as createTanStackRouter } from "@tanstack/react-router";
 import { RoutePendingFallback } from "./components/ui/RoutePendingFallback";
+import type { RouterContext } from "./routerContext";
 import { routeTree } from "./routeTree.gen";
 
-export function createRouter() {
+export function createRouter(context: RouterContext) {
   return createTanStackRouter({
     routeTree,
+    context,
     scrollRestoration: true,
     defaultPreload: "intent",
     defaultPendingComponent: RoutePendingFallback,

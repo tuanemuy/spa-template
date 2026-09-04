@@ -15,6 +15,7 @@
     "@tanstack/db": "^0.8.7",
     "@tanstack/react-db": "^0.3.7",
     "@tanstack/react-router": "^1.169.2",
+    "better-auth": "^1.7.2",
     "cmdk": "^1.1.1",
     "radix-ui": "^1.6.7",
     "react": "^19.2.6",

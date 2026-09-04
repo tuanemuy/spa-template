@@ -70,6 +70,7 @@ describe("createRelayDispatcher", () => {
       "offline",
     ],
     ["unauthorized", { kind: "unauthorized" }, "unauthorized"],
+    ["forbidden", { kind: "forbidden" }, "forbidden"],
     ["outdated", { kind: "outdated" }, "outdated"],
   ] as const)(
     "releases the whole batch on %s and reports the transport state",

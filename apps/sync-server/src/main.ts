@@ -7,6 +7,11 @@ import { createSyncServerContainer } from "@repo/core/application/di/syncServer"
 import { ConsoleLogger } from "@repo/core/application/ports/logger";
 import { WebSocketServer } from "ws";
 import { createSyncApp } from "./app";
+import {
+  configuredSocialProviders,
+  createAuth,
+  createAuthenticate,
+} from "./auth";
 import { createChangeHub } from "./changeHub";
 import { openDatabase } from "./database";
 import { loadEnv } from "./env";
@@ -15,10 +20,16 @@ const env = loadEnv();
 const logger = ConsoleLogger;
 const { client, db } = await openDatabase(env);
 const container = createSyncServerContainer({ db, logger });
+const auth = createAuth({ db, env, logger });
 const hub = createChangeHub();
 const app = createSyncApp({
   container,
   hub,
+  authenticate: createAuthenticate(auth, container.membershipReader),
+  auth: {
+    handler: (request) => auth.handler(request),
+    socialProviders: configuredSocialProviders(env),
+  },
   upgradeWebSocket,
   ...(env.STATIC_ROOT !== undefined ? { staticRoot: env.STATIC_ROOT } : {}),
 });
@@ -36,6 +47,7 @@ const server = serve(
     logger.info(`[sync] listening on http://${info.address}:${info.port}`, {
       database: env.DATABASE_URL,
       staticRoot: env.STATIC_ROOT ?? null,
+      socialProviders: configuredSocialProviders(env),
     });
   },
 );

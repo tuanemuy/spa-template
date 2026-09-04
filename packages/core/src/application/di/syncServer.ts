@@ -1,4 +1,5 @@
 import type { Database } from "@repo/core/adapters/libsql/client";
+import { LibsqlMembershipReader } from "@repo/core/adapters/libsql/repositories/membershipReader";
 import { LibsqlSyncStore } from "@repo/core/adapters/libsql/repositories/syncStore";
 import { type Clock, SystemClock } from "../ports/clock";
 import { type IdGenerator, UuidV7Generator } from "../ports/idGenerator";
@@ -28,5 +29,6 @@ export function createSyncServerContainer(
     idGenerator,
     logger,
     syncStore: new LibsqlSyncStore(options.db, idGenerator, clock),
+    membershipReader: new LibsqlMembershipReader(options.db),
   };
 }

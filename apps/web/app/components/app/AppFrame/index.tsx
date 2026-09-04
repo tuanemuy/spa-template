@@ -4,7 +4,7 @@ import { CommandProvider, useCommands } from "@/commands/context";
 import { UpdatePrompt } from "@/components/app/UpdatePrompt";
 import { CommandPalette } from "@/components/palette/CommandPalette";
 import { PaletteProvider } from "@/components/palette/context";
-import { useRuntime } from "@/store/context";
+import { useOptionalRuntime } from "@/store/context";
 import {
   THEME_PREFERENCES,
   type ThemePreference,
@@ -18,7 +18,8 @@ import { TodoListUiProvider, useTodoListUi } from "@/store/todoListUi";
  * Everything that is the same on every route: the command registry and
  * its keyboard listener, the theme, the todo-list UI state (selection
  * survives navigation), the global navigation chords, the update prompt
- * and the palette.
+ * and the palette. The palette searches the todo collection, so it is
+ * only mounted once a workspace runtime exists.
  */
 export function AppFrame({ children }: { children: ReactNode }) {
   return (
@@ -55,6 +56,20 @@ function GlobalCommands() {
       group: "移動",
       keys: ["g t"],
       run: () => void navigate({ to: "/todo" }),
+    },
+    {
+      id: "nav.members",
+      label: "メンバーへ移動",
+      group: "移動",
+      keys: ["g m"],
+      run: () => void navigate({ to: "/todo/members" }),
+    },
+    {
+      id: "nav.workspaces",
+      label: "ワークスペースを切り替え",
+      group: "移動",
+      keys: ["g w"],
+      run: () => void navigate({ to: "/workspaces", search: {} }),
     },
     {
       id: "nav.about",
@@ -94,7 +109,9 @@ function ThemeCommands() {
 function AppCommandPalette() {
   const navigate = useNavigate();
   const ui = useTodoListUi();
-  const { actions } = useRuntime();
+  const runtime = useOptionalRuntime();
+  if (runtime === null) return null;
+  const { actions } = runtime;
   return (
     <CommandPalette
       onOpenTodo={(id) => {

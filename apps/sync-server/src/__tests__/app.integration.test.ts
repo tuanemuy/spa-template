@@ -6,19 +6,32 @@ import type { SyncChange } from "@repo/core/application/sync/change";
 import {
   SYNC_PROTOCOL_HEADER,
   SYNC_PROTOCOL_VERSION,
+  SYNC_WORKSPACE_HEADER,
   type WireEvent,
 } from "@repo/core/application/sync/wire";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createTestSyncServer,
+  TEST_USER_HEADER,
   type TestSyncServer,
 } from "../testing/testServer";
 
 const ids = new FakeIdGenerator();
-const headers = {
+const W = "workspace-a";
+const OTHER = "workspace-b";
+const ALICE = "alice";
+const BOB = "bob";
+
+const headersFor = (
+  userId: string | null,
+  workspaceId: string | null = W,
+): Record<string, string> => ({
   "content-type": "application/json",
   [SYNC_PROTOCOL_HEADER]: String(SYNC_PROTOCOL_VERSION),
-};
+  ...(workspaceId !== null ? { [SYNC_WORKSPACE_HEADER]: workspaceId } : {}),
+  ...(userId !== null ? { [TEST_USER_HEADER]: userId } : {}),
+});
+const headers = headersFor(ALICE);
 
 const created = (id: string, title = "a"): WireEvent => ({
   id: ids.next(),
@@ -32,6 +45,8 @@ describe("sync app", () => {
   let server: TestSyncServer;
   beforeEach(async () => {
     server = await createTestSyncServer();
+    await server.seedWorkspace({ id: W, members: [ALICE] });
+    await server.seedWorkspace({ id: OTHER, members: [BOB] });
   });
   afterEach(() => server.close());
 
@@ -42,8 +57,8 @@ describe("sync app", () => {
       body: JSON.stringify({ events }),
       ...init,
     });
-  const pull = (query: string) =>
-    server.app.request(`/sync/pull?${query}`, { headers });
+  const pull = (query: string, as: Record<string, string> = headers) =>
+    server.app.request(`/sync/pull?${query}`, { headers: as });
 
   it("answers 426 to every sync endpoint without the protocol version", async () => {
     const responses = await Promise.all([
@@ -59,6 +74,28 @@ describe("sync app", () => {
       error: "PROTOCOL_MISMATCH",
       expected: SYNC_PROTOCOL_VERSION,
     });
+  });
+
+  it("answers 400 when the request names no workspace", async () => {
+    const response = await pull("since=0", headersFor(ALICE, null));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "MISSING_WORKSPACE" });
+  });
+
+  it("answers 401 without a session and 403 to a non-member, on every endpoint", async () => {
+    const anonymous = headersFor(null);
+    const stranger = headersFor(BOB);
+    const statuses = await Promise.all([
+      pull("since=0", anonymous),
+      push([created(ids.next())], { headers: anonymous }),
+      server.app.request(
+        `/sync/ws?protocol=${SYNC_PROTOCOL_VERSION}&workspace=${W}`,
+      ),
+      pull("since=0", stranger),
+      push([created(ids.next())], { headers: stranger }),
+    ]);
+    expect(statuses.map((r) => r.status)).toEqual([401, 401, 401, 403, 403]);
+    expect(await statuses[3]?.json()).toEqual({ error: "NOT_A_MEMBER" });
   });
 
   it("refuses a malformed envelope as a whole with 400", async () => {
@@ -100,9 +137,30 @@ describe("sync app", () => {
     });
   });
 
+  it("serves each workspace only its own rows", async () => {
+    const mine = ids.next();
+    const theirs = ids.next();
+    await push([created(mine, "mine")]);
+    await push([created(theirs, "theirs")], {
+      headers: headersFor(BOB, OTHER),
+    });
+
+    const alice = await (await pull("since=0")).json();
+    expect(alice.changes.map((c: SyncChange) => c.aggregateId)).toEqual([mine]);
+    expect(alice.cursor).toBe(2);
+    const bob = await (await pull("since=0", headersFor(BOB, OTHER))).json();
+    expect(bob.changes.map((c: SyncChange) => c.aggregateId)).toEqual([theirs]);
+  });
+
   it("delivers every commit to a subscriber registered before it, in seq order, across concurrent pushes", async () => {
     const received: SyncChange[] = [];
-    const unsubscribe = server.hub.subscribe((change) => received.push(change));
+    const elsewhere: SyncChange[] = [];
+    const unsubscribe = server.hub.subscribe(W, (change) =>
+      received.push(change),
+    );
+    const unsubscribeOther = server.hub.subscribe(OTHER, (change) =>
+      elsewhere.push(change),
+    );
 
     const responses = await Promise.all(
       Array.from({ length: 12 }, () => push([created(ids.next())])),
@@ -113,6 +171,9 @@ describe("sync app", () => {
     expect(received.map((c) => c.seq)).toEqual(
       Array.from({ length: 12 }, (_, i) => i + 1),
     );
+    // Another workspace's subscriber sees none of it.
+    expect(elsewhere).toHaveLength(0);
+    unsubscribeOther();
     // Nothing published after unsubscribing.
     await push([created(ids.next())]);
     expect(received).toHaveLength(12);
@@ -132,9 +193,16 @@ describe("sync app", () => {
     expect((await pull("since=0")).status).toBe(200);
   });
 
-  it("404s unknown sync paths and does not fall through to static", async () => {
-    const response = await server.app.request("/sync/nope", { headers });
-    expect(response.status).toBe(404);
+  it("404s unknown sync and api paths and does not fall through to static", async () => {
+    expect((await server.app.request("/sync/nope", { headers })).status).toBe(
+      404,
+    );
+    expect((await server.app.request("/api/nope")).status).toBe(404);
+  });
+
+  it("lists no social providers when Better Auth is not mounted", async () => {
+    const response = await server.app.request("/api/auth-config");
+    expect(await response.json()).toEqual({ socialProviders: [] });
   });
 });
 
@@ -163,7 +231,7 @@ describe("static serving", () => {
   });
 
   it("revalidates the shell, the worker and client-side routes", async () => {
-    for (const url of ["/", "/sw.js", "/todo/about"]) {
+    for (const url of ["/", "/sw.js", "/todo/about", "/login"]) {
       const response = await server.app.request(url);
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toBe("no-cache");

@@ -7,7 +7,12 @@ import type { SyncChange } from "./change";
 import type { PushOutcome, PushResult, SyncGateway } from "./gateway";
 
 /** What the last push taught us about the connection to the server. */
-export type TransportState = "online" | "offline" | "unauthorized" | "outdated";
+export type TransportState =
+  | "online"
+  | "offline"
+  | "unauthorized"
+  | "forbidden"
+  | "outdated";
 
 export type RelayDispatcherDeps = Readonly<{
   gateway: SyncGateway;
@@ -22,7 +27,7 @@ export type RelayDispatcherDeps = Readonly<{
  * carrying the server's `SyncChange`). Request-level outcomes release the
  * whole batch as `unreachable` so no row's retry budget is spent on a
  * connection problem, and are reported through `onTransport` so the
- * runner can stop relaying on `unauthorized` / `outdated`.
+ * runner can stop relaying on `unauthorized` / `forbidden` / `outdated`.
  */
 export function createRelayDispatcher(
   deps: RelayDispatcherDeps,
@@ -43,6 +48,9 @@ export function createRelayDispatcher(
         return releaseAll(events);
       case "unauthorized":
         onTransport("unauthorized");
+        return releaseAll(events);
+      case "forbidden":
+        onTransport("forbidden");
         return releaseAll(events);
       case "outdated":
         onTransport("outdated");

@@ -31,6 +31,7 @@ packages/core/src/
 │   │   ├── ${domain}Reader.ts     read-only port for the presentation read model
 │   │   ├── replicaUnitOfWork.ts   the replica-side transaction (todos + outbox + meta)
 │   │   ├── syncMetaRepository.ts, syncStore.ts
+│   │   ├── membershipReader.ts    may this user sync this workspace?
 │   │   └── __tests__/*.contract.ts  port contract suites every adapter runs
 │   ├── errors.ts                  NotFound / Conflict / Unauthorized / Forbidden / SystemError + helpers
 │   ├── events/
@@ -49,7 +50,7 @@ packages/core/src/
 │       └── __tests__/
 ├── adapters/
 │   ├── indexeddb/                 the browser's store: client, schema, repositories, unitOfWork, replicaUnitOfWork
-│   ├── libsql/                    the sync server's store: client, schema, repositories/syncStore.ts, migrations/
+│   ├── libsql/                    the sync server's store: client, schema (+ authSchema for Better Auth's tables), repositories/{syncStore,membershipReader}.ts, migrations/
 │   └── http/syncGateway.ts        the client's SyncGateway over fetch + WebSocket
 └── lib/
     ├── error.ts                   CodedError base + SerializedErrorBase / FieldErrors / SerializableError (structure only; the union is assembled in presentation)
@@ -356,8 +357,10 @@ The two runtimes then compose them:
 export type BrowserContainer = RequestContainer & RelayContainer & ReplicaContainer &
   Readonly<{ todoReader: TodoReader }>;
 
-// The sync server runs no usecase; it applies pushed events through the store.
-export type SyncServerContainer = SharedDeps & Readonly<{ syncStore: SyncStore }>;
+// The sync server runs no usecase; it applies pushed events through the store,
+// and resolves the caller into an Actor through the membership reader.
+export type SyncServerContainer = SharedDeps &
+  Readonly<{ syncStore: SyncStore; membershipReader: MembershipReader }>;
 ```
 
 Wiring lives in `di/browser.ts` (`createBrowserContainer` — opens the workspace IndexedDB database and returns `{ container, db, close, destroy }`) and `di/syncServer.ts` (`createSyncServerContainer` — takes an already-migrated libSQL handle; the caller owns the client lifecycle and the migration step).
@@ -404,7 +407,7 @@ Key points:
 
 There is a second, narrower provider on the replica side: `ReplicaUnitOfWorkProvider` (`application/ports/replicaUnitOfWork.ts`) spans `todos` + `outbox` + `meta` and has no OCC, because it applies what the server has already decided — write the snapshot, re-fold the aggregate's pending events on top, move the cursor, all or nothing.
 
-The sync server has no unit of work at all: it never runs a usecase. `LibsqlSyncStore.apply` (`adapters/libsql/repositories/syncStore.ts`) is its one transactional path — the single writer that assigns `sync_seq`, writes the snapshot and records the event id together, serialised by `writeLock.ts` within the process and by the driver's busy timeout across processes.
+The sync server has no unit of work at all: it never runs a usecase. `LibsqlSyncStore.apply(workspaceId, fn)` (`adapters/libsql/repositories/syncStore.ts`) is its one transactional path — the single writer that assigns `sync_seq`, writes the snapshot and records the event id together, serialised by `writeLock.ts` within the process and by the driver's busy timeout across processes. The context it hands `fn` is bound to one workspace: `findState` only sees that workspace's rows and `writeState` refuses an id another workspace owns (`ConflictError("AGGREGATE_FOREIGN")`), which is what lets `applyPushedEvent(container, actor, event)` stay free of any ownership check of its own.
 
 There is no application-level retry anywhere: `ConflictError` is a real outcome the caller must handle.
 
