@@ -1,5 +1,4 @@
-import type { EventDecoder, EventId } from "@repo/core/domain/common/event";
-import { EventId as EventIdVo } from "@repo/core/domain/common/event";
+import { EventId } from "@repo/core/domain/common/event";
 import { isBusinessRuleError } from "@repo/core/domain/error";
 import { applyTodoEvent } from "@repo/core/domain/todo/applyEvent";
 import type { TodoEvent } from "@repo/core/domain/todo/events";
@@ -7,8 +6,8 @@ import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { createSerialQueue } from "@repo/core/lib/serialQueue";
 import type { SyncServerContainer } from "../di/types";
 import { isSystemError, SystemErrorCode } from "../errors";
+import { defaultEventDecoderRegistry, findDecoder } from "../events/registry";
 import type { IdGenerator } from "../ports/idGenerator";
-import { todoEventDecoders } from "../todo/eventDecoders";
 import { type SyncChange, toSyncChange } from "./change";
 import type { PushResult } from "./gateway";
 import type { WireEvent } from "./wire";
@@ -144,7 +143,7 @@ export async function decodePushedEvent(
   container: SyncServerDeps & { idGenerator: IdGenerator },
   wire: WireEvent,
 ): Promise<DecodedPushedEvent> {
-  const id = EventIdVo.create(wire.id);
+  const id = EventId.create(wire.id);
   const rejected = (
     kind: "validation" | "business",
     reason: string,
@@ -160,11 +159,7 @@ export async function decodePushedEvent(
   ) {
     return rejected("validation", "MALFORMED_ID", null);
   }
-  const decoder = (
-    todoEventDecoders as Readonly<
-      Record<string, EventDecoder<TodoEvent> | undefined>
-    >
-  )[wire.type];
+  const decoder = findDecoder(defaultEventDecoderRegistry, wire.type);
   if (decoder === undefined) {
     return rejected("validation", `UNKNOWN_EVENT_TYPE ${wire.type}`, null);
   }

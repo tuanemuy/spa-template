@@ -72,7 +72,7 @@ describe("mutations propagate between tabs", () => {
       "B to see the rename",
     );
 
-    await a.actions.toggleTodo(id, true).isPersisted.promise;
+    await a.actions.setTodoStatus(id, "completed").isPersisted.promise;
     await waitFor(
       () => b.todos.collection.get(id)?.status === "completed",
       2_000,

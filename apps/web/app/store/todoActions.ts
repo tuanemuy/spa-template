@@ -4,13 +4,14 @@ import { createTodo } from "@repo/core/application/todo/createTodo";
 import { deleteTodo } from "@repo/core/application/todo/deleteTodo";
 import { renameTodo } from "@repo/core/application/todo/renameTodo";
 import type { TodoView } from "@repo/core/application/todo/view";
+import type { TodoStatus } from "@repo/core/domain/todo/valueObject";
 import { createOptimisticAction, type Transaction } from "@tanstack/db";
 import type { TodoStore } from "./todoCollection";
 
 export type TodoActions = Readonly<{
   /** Mints the id up front so the caller can address the row immediately. */
   createTodo: (title: string) => { id: string; transaction: Transaction };
-  toggleTodo: (id: string, completed: boolean) => Transaction;
+  setTodoStatus: (id: string, status: TodoStatus) => Transaction;
   renameTodo: (id: string, title: string) => Transaction;
   deleteTodo: (id: string) => Transaction;
 }>;
@@ -34,6 +35,9 @@ export type TodoActionsDeps = Readonly<{
  * row through the store — that write is what lets TanStack DB drop the
  * optimistic overlay without the row flickering back. If the usecase
  * throws, the transaction fails and the overlay is rolled back.
+ *
+ * Inputs arrive already validated by the transport schema (which trims),
+ * so the optimistic row uses them as they are.
  */
 export function createTodoActions(deps: TodoActionsDeps): TodoActions {
   const { container, todos } = deps;
@@ -44,7 +48,7 @@ export function createTodoActions(deps: TodoActionsDeps): TodoActions {
       const now = container.clock.now().toISOString();
       const optimistic: TodoView = {
         id,
-        title: title.trim(),
+        title,
         status: "active",
         createdAt: now,
         updatedAt: now,
@@ -58,16 +62,16 @@ export function createTodoActions(deps: TodoActionsDeps): TodoActions {
     },
   });
 
-  const toggle = createOptimisticAction<{ id: string; completed: boolean }>({
-    onMutate: ({ id, completed }) => {
+  const setStatus = createOptimisticAction<{ id: string; status: TodoStatus }>({
+    onMutate: ({ id, status }) => {
       todos.collection.update(id, (draft) => {
-        draft.status = completed ? "completed" : "active";
+        draft.status = status;
       });
     },
-    mutationFn: async ({ id, completed }) => {
+    mutationFn: async ({ id, status }) => {
       const { todo } = await changeTodoStatus({
         container,
-        input: { id, status: completed ? "completed" : "active" },
+        input: { id, status },
       });
       todos.confirm([todo]);
       committed(id);
@@ -77,7 +81,7 @@ export function createTodoActions(deps: TodoActionsDeps): TodoActions {
   const rename = createOptimisticAction<{ id: string; title: string }>({
     onMutate: ({ id, title }) => {
       todos.collection.update(id, (draft) => {
-        draft.title = title.trim();
+        draft.title = title;
       });
     },
     mutationFn: async ({ id, title }) => {
@@ -103,7 +107,7 @@ export function createTodoActions(deps: TodoActionsDeps): TodoActions {
       const id = container.idGenerator.next();
       return { id, transaction: observe(create({ id, title })) };
     },
-    toggleTodo: (id, completed) => observe(toggle({ id, completed })),
+    setTodoStatus: (id, status) => observe(setStatus({ id, status })),
     renameTodo: (id, title) => observe(rename({ id, title })),
     deleteTodo: (id) => observe(remove({ id })),
   };

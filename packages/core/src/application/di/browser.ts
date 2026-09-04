@@ -67,7 +67,7 @@ export async function createBrowserContainer(
       relayTrigger,
     ),
     outboxRepository: new IndexedDbOutboxRepository(db, clock, idGenerator),
-    todoRepository: createTodoReader(db, idGenerator),
+    todoReader: createTodoReader(db, idGenerator),
     syncMetaRepository: new IndexedDbSyncMetaRepository(db),
     replicaUnitOfWorkProvider: new IndexedDbReplicaUnitOfWorkProvider(
       db,

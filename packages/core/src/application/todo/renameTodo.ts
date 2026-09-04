@@ -1,5 +1,5 @@
 import { Todo } from "@repo/core/domain/todo/entity";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { NotFoundError } from "../errors";
 import type { ServiceArgs } from "../types";
 import { type TodoView, toTodoView } from "./view";
@@ -19,6 +19,7 @@ export async function renameTodo({
 }: ServiceArgs<RenameTodoInput>): Promise<RenameTodoOutput> {
   const now = container.clock.now();
   const id = TodoId.create(input.id);
+  const title = TodoTitle.create(input.title);
 
   const next = await container.unitOfWorkProvider.run(
     async ({ todoRepository, collectEvents }) => {
@@ -30,15 +31,11 @@ export async function renameTodo({
         );
       }
 
-      const { entity: renamed, eventDrafts } = Todo.rename(
-        found.entity,
-        input.title,
-        now,
-      );
+      const { entity, eventDrafts } = Todo.rename(found.entity, title, now);
       if (eventDrafts.length === 0) return found.entity;
-      await todoRepository.save(renamed, found.expectedVersion);
+      await todoRepository.save(entity, found.expectedVersion);
       collectEvents(eventDrafts);
-      return renamed;
+      return entity;
     },
   );
 

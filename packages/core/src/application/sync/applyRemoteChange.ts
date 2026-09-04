@@ -1,17 +1,18 @@
 import { Version } from "@repo/core/domain/common/version";
-import { applyTodoEvent, TodoState } from "@repo/core/domain/todo/applyEvent";
+import { applyTodoEvent } from "@repo/core/domain/todo/applyEvent";
+import { TodoState } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import type { ReplicaContainer } from "../di/types";
+import {
+  decodeOutboxEntry,
+  defaultEventDecoderRegistry,
+  type EventDecoderRegistry,
+} from "../events/registry";
 import type { OutboxEntry } from "../ports/outboxRepository";
 import type {
   ReplicaTodoState,
   ReplicaUnitOfWorkContext,
 } from "../ports/replicaUnitOfWork";
-import {
-  decodeOutboxEntry,
-  defaultEventDecoderRegistry,
-  type EventDecoderRegistry,
-} from "../workers/eventRelayWorker";
 import { type SyncChange, todoFromSnapshot } from "./change";
 
 export type ApplyRemoteChangeOptions = Readonly<{
@@ -86,8 +87,7 @@ export async function rebaseAggregate(
   const base = baseState(change, local, deps.clock.now());
   const pending = await ctx.pendingEvents(change.aggregateId);
   const state = foldPending(base, pending, registry, deps.logger);
-  // `base` is never null, and folding never turns a state into null.
-  await ctx.replaceState(state ?? base, change.seq);
+  await ctx.replaceState(state, change.seq);
   return { kind: "applied" };
 }
 
@@ -121,14 +121,19 @@ function baseState(
  * current state cannot take (`noop`, `missing`) are skipped, exactly as
  * the server would skip them; a row that no longer decodes is skipped
  * too — the relay is the place that quarantines it.
+ *
+ * Folding never loses a state, so a `TodoState` base yields a
+ * `TodoState`. A `null` base (bootstrap rebuilding an aggregate the
+ * server does not know) yields `null` only when the pending rows cannot
+ * stand on their own, i.e. no `created` at the head.
  */
-export function foldPending(
-  base: TodoState | null,
+export function foldPending<TBase extends TodoState | null>(
+  base: TBase,
   pending: readonly OutboxEntry[],
   registry: EventDecoderRegistry,
   logger: ReplicaDeps["logger"],
-): TodoState | null {
-  let state = base;
+): TBase | TodoState {
+  let state: TBase | TodoState = base;
   for (const entry of pending) {
     try {
       const event = decodeOutboxEntry(entry, registry);

@@ -10,7 +10,7 @@ import { deleteTodo } from "@repo/core/application/todo/deleteTodo";
 import type { ExpectedVersion } from "@repo/core/domain/common/transactionalRepository";
 import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoEvents } from "@repo/core/domain/todo/events";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it, vi } from "vitest";
 import { FakeIdGenerator } from "../../../application/__tests__/fakes";
 import {
@@ -46,7 +46,7 @@ describe("IndexedDbUnitOfWorkProvider", () => {
   it("aborts the transaction when fn throws: neither todos nor outbox is written", async () => {
     const { container, db } = get();
     const { entity, eventDrafts } = Todo.create(
-      { id: ids.next(), title: "doomed" },
+      { id: TodoId.create(ids.next()), title: TodoTitle.create("doomed") },
       T0,
     );
     const boom = new Error("boom");
@@ -85,7 +85,7 @@ describe("IndexedDbUnitOfWorkProvider", () => {
     expect(outbox.map((row) => [row.type, row.aggregateId])).toEqual([
       ["todo.created", a],
       ["todo.created", b],
-      ["todo.toggled", a],
+      ["todo.statusChanged", a],
     ]);
     const seqs = outbox.map((row) => row.seq);
     for (let i = 1; i < seqs.length; i++) {
@@ -100,7 +100,7 @@ describe("IndexedDbUnitOfWorkProvider", () => {
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([TodoEvents.created(id, "x" as never, T0)]);
       collectEvents([
-        TodoEvents.toggled(id, true, T0),
+        TodoEvents.statusChanged(id, "completed", T0),
         TodoEvents.deleted(id, T0),
       ]);
     });
@@ -108,7 +108,7 @@ describe("IndexedDbUnitOfWorkProvider", () => {
     const outbox = await readOutboxRows(db);
     expect(outbox.map((row) => row.type)).toEqual([
       "todo.created",
-      "todo.toggled",
+      "todo.statusChanged",
       "todo.deleted",
     ]);
   });
@@ -125,7 +125,11 @@ describe("IndexedDbUnitOfWorkProvider", () => {
       await container.unitOfWorkProvider.run(async ({ todoRepository }) => {
         const found = await todoRepository.findById(todoId);
         if (!found) throw new Error("expected todo");
-        const { entity } = Todo.rename(found.entity, "renamed", T0);
+        const { entity } = Todo.rename(
+          found.entity,
+          TodoTitle.create("renamed"),
+          T0,
+        );
         await todoRepository.save(entity, 0 as ExpectedVersion<Todo>);
       });
     } catch (error) {
@@ -200,14 +204,17 @@ describe("IndexedDbUnitOfWorkProvider", () => {
     const outbox = await readOutboxRows(db);
     expect(outbox.map((row) => row.type)).toEqual([
       "todo.created",
-      "todo.toggled",
+      "todo.statusChanged",
       "todo.deleted",
     ]);
   });
 
   it("fails loudly when fn awaits something that is not an IDB request", async () => {
     const { container, db } = get();
-    const { entity } = Todo.create({ id: ids.next(), title: "late" }, T0);
+    const { entity } = Todo.create(
+      { id: TodoId.create(ids.next()), title: TodoTitle.create("late") },
+      T0,
+    );
 
     let caught: unknown;
     try {

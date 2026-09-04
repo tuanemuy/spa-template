@@ -1,3 +1,4 @@
+import { TODO_STATUSES } from "@repo/core/domain/todo/valueObject";
 import type { DBSchema } from "idb";
 import { z } from "zod";
 
@@ -29,7 +30,7 @@ const syncSeq = z.number().int().nonnegative().optional();
 const liveTodoRowSchema = z
   .object({
     id: z.string(),
-    status: z.enum(["active", "completed"]),
+    status: z.enum(TODO_STATUSES),
     title: z.string(),
     version: z.number().int().nonnegative(),
     createdAt: timestamp,

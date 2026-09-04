@@ -17,47 +17,74 @@ export type CompletedTodo = TodoBase & Readonly<{ status: "completed" }>;
 
 export type Todo = ActiveTodo | CompletedTodo;
 
-function complete(
-  todo: ActiveTodo,
-  now: Date,
-): WithEventDrafts<CompletedTodo, TodoEvent> {
-  const next: CompletedTodo = {
-    ...todo,
-    status: "completed",
-    version: Version.next(todo.version),
-    updatedAt: now,
-  };
-  return {
-    entity: next,
-    eventDrafts: [TodoEvents.toggled(next.id, true, now)],
-  };
-}
+/**
+ * Marker left behind when a todo is deleted. Deletion is never a physical
+ * removal: the tombstone keeps the aggregate id resolvable so a late event
+ * for it (from another client, or a pending local event being rebased) is
+ * recognised as "already deleted" instead of "never existed".
+ */
+export type TodoTombstone = Readonly<{
+  status: "deleted";
+  id: TodoId;
+  deletedAt: Date;
+}>;
 
-function reopen(
-  todo: CompletedTodo,
-  now: Date,
-): WithEventDrafts<ActiveTodo, TodoEvent> {
-  const next: ActiveTodo = {
-    ...todo,
-    status: "active",
-    version: Version.next(todo.version),
-    updatedAt: now,
-  };
-  return {
-    entity: next,
-    eventDrafts: [TodoEvents.toggled(next.id, false, now)],
-  };
-}
+/** Everything an aggregate id can resolve to: a live todo or its tombstone. */
+export type TodoState = Todo | TodoTombstone;
 
-function rename(
+export const TodoState = {
+  isTombstone: (state: TodoState): state is TodoTombstone =>
+    state.status === "deleted",
+  isLive: (state: TodoState): state is Todo => state.status !== "deleted",
+  tombstone: (id: TodoId, deletedAt: Date): TodoTombstone => ({
+    status: "deleted",
+    id,
+    deletedAt,
+  }),
+};
+
+function withStatus<TStatus extends TodoStatus>(
   todo: Todo,
-  newTitle: string,
+  status: TStatus,
+  now: Date,
+): TodoBase & Readonly<{ status: TStatus }> {
+  return {
+    ...todo,
+    status,
+    version: Version.next(todo.version),
+    updatedAt: now,
+  };
+}
+
+/**
+ * Moves the todo to `status`. Set semantics: asking for the status it
+ * already has changes nothing and emits nothing, so the same call is what
+ * a usecase makes on user intent and what `applyTodoEvent` makes on a
+ * replayed event.
+ */
+function setStatus(
+  todo: Todo,
+  status: TodoStatus,
   now: Date,
 ): WithEventDrafts<Todo, TodoEvent> {
-  const title = TodoTitle.create(newTitle);
-  if (title === todo.title) {
-    return { entity: todo, eventDrafts: [] };
-  }
+  if (todo.status === status) return { entity: todo, eventDrafts: [] };
+  const next: Todo =
+    status === "completed"
+      ? withStatus(todo, "completed", now)
+      : withStatus(todo, "active", now);
+  return {
+    entity: next,
+    eventDrafts: [TodoEvents.statusChanged(next.id, status, now)],
+  };
+}
+
+/** Set semantics as well: renaming to the current title is a no-op. */
+function rename(
+  todo: Todo,
+  title: TodoTitle,
+  now: Date,
+): WithEventDrafts<Todo, TodoEvent> {
+  if (title === todo.title) return { entity: todo, eventDrafts: [] };
   const next: Todo = {
     ...todo,
     title,
@@ -67,6 +94,21 @@ function rename(
   return {
     entity: next,
     eventDrafts: [TodoEvents.renamed(next.id, title, now)],
+  };
+}
+
+/**
+ * The terminal transition. The tombstone is the successor state, so it
+ * carries the same `now` the event does — storage and the event stream
+ * never disagree about when the todo went away.
+ */
+function remove(
+  todo: Todo,
+  now: Date,
+): WithEventDrafts<TodoTombstone, TodoEvent> {
+  return {
+    entity: TodoState.tombstone(todo.id, now),
+    eventDrafts: [TodoEvents.deleted(todo.id, now)],
   };
 }
 
@@ -81,19 +123,26 @@ type ReconstructInput = Readonly<{
   updatedAt: Date;
 }>;
 
+/**
+ * Transitions take value objects, not raw input: the caller builds them
+ * at its boundary (a usecase from transport input, a decoder from the
+ * wire) so a `BusinessRuleError` surfaces before any transaction opens.
+ * `reconstruct` is the one entry that takes primitives, because a stored
+ * row is exactly what has not been through a value object yet.
+ */
 export const Todo = {
   isActive: (todo: Todo): todo is ActiveTodo => todo.status === "active",
   isCompleted: (todo: Todo): todo is CompletedTodo =>
     todo.status === "completed",
 
   create: (
-    params: { id: string; title: string },
+    params: Readonly<{ id: TodoId; title: TodoTitle }>,
     now: Date,
   ): WithEventDrafts<ActiveTodo, TodoEvent> => {
     const todo: ActiveTodo = {
       status: "active",
-      id: TodoId.create(params.id),
-      title: TodoTitle.create(params.title),
+      id: params.id,
+      title: params.title,
       version: Version.initial(),
       createdAt: now,
       updatedAt: now,
@@ -131,9 +180,9 @@ export const Todo = {
     }
   },
 
+  setStatus,
+
   rename,
 
-  complete,
-
-  reopen,
+  delete: remove,
 };

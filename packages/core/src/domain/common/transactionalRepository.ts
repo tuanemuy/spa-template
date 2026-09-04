@@ -53,13 +53,26 @@ export type Versioned<T> = {
  * constructor, before the lookup — and a foreign id (a `UserId` passed
  * to a `Todo` repository) becomes a type error. The `string` default
  * exists only as a fallback for aggregates that have no dedicated id VO.
+ *
+ * `TDeleted` is what `delete` takes. By default it is the id, i.e. a
+ * physical removal. An aggregate whose deletion is itself a state (a
+ * tombstone the domain produces, as `Todo.delete` does) binds it to
+ * that state instead, so the row the adapter writes is the domain's
+ * successor state and not something the adapter invents.
  */
-export interface TransactionalRepository<TEntity, TId = string> {
+export interface TransactionalRepository<
+  TEntity,
+  TId = string,
+  TDeleted = TId,
+> {
   insert(entity: TEntity): Promise<void>;
   findById(id: TId): Promise<Versioned<TEntity> | null>;
   save(
     entity: TEntity,
     expectedVersion: ExpectedVersion<TEntity>,
   ): Promise<void>;
-  delete(id: TId, expectedVersion: ExpectedVersion<TEntity>): Promise<void>;
+  delete(
+    target: TDeleted,
+    expectedVersion: ExpectedVersion<TEntity>,
+  ): Promise<void>;
 }

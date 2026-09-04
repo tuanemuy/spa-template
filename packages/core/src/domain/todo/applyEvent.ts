@@ -1,32 +1,6 @@
 import type { EventDraft } from "@repo/core/domain/common/event";
-import { Todo } from "./entity";
-import { type TodoEvent, TodoEvents } from "./events";
-import type { TodoId } from "./valueObject";
-
-/**
- * Marker left behind when a todo is deleted. Deletion is never a physical
- * removal: the tombstone keeps the aggregate id resolvable so a late event
- * for it (from another client, or a pending local event being rebased) is
- * recognised as "already deleted" instead of "never existed".
- */
-export type TodoTombstone = Readonly<{
-  status: "deleted";
-  id: TodoId;
-  deletedAt: Date;
-}>;
-
-export type TodoState = Todo | TodoTombstone;
-
-export const TodoState = {
-  isTombstone: (state: TodoState): state is TodoTombstone =>
-    state.status === "deleted",
-  isLive: (state: TodoState): state is Todo => state.status !== "deleted",
-  tombstone: (id: TodoId, deletedAt: Date): TodoTombstone => ({
-    status: "deleted",
-    id,
-    deletedAt,
-  }),
-};
+import { Todo, type TodoState } from "./entity";
+import type { TodoEvent } from "./events";
 
 export type ApplyResult =
   | {
@@ -52,54 +26,52 @@ export type ApplyResult =
  * that has no state yet; the caller decides whether to retry later (its
  * `created` may still be in flight) or to drop the event.
  *
- * Pure: the only clock is `now`, which stamps `updatedAt` / `deletedAt`.
+ * Each arm is the entity transition of the same name, so the semantics
+ * live in exactly one place. Pure: the only clock is `now`, which stamps
+ * `updatedAt` / `deletedAt`.
  */
 export function applyTodoEvent(
   current: TodoState | null,
   event: TodoEvent,
   now: Date,
 ): ApplyResult {
-  if (current !== null && TodoState.isTombstone(current)) {
+  if (current !== null && current.status === "deleted") {
     return { kind: "noop" };
   }
 
   switch (event.type) {
     case "todo.created": {
       if (current !== null) return { kind: "noop" };
-      const { entity, eventDrafts } = Todo.create(
-        { id: event.payload.todoId, title: event.payload.title },
-        now,
+      return applied(
+        Todo.create(
+          { id: event.payload.todoId, title: event.payload.title },
+          now,
+        ),
       );
-      return { kind: "applied", state: entity, eventDrafts };
     }
-    case "todo.toggled": {
+    case "todo.statusChanged": {
       if (current === null) return { kind: "missing" };
-      if (event.payload.completed) {
-        if (Todo.isCompleted(current)) return { kind: "noop" };
-        const { entity, eventDrafts } = Todo.complete(current, now);
-        return { kind: "applied", state: entity, eventDrafts };
-      }
-      if (Todo.isActive(current)) return { kind: "noop" };
-      const { entity, eventDrafts } = Todo.reopen(current, now);
-      return { kind: "applied", state: entity, eventDrafts };
+      return applied(Todo.setStatus(current, event.payload.status, now));
     }
     case "todo.renamed": {
       if (current === null) return { kind: "missing" };
-      const { entity, eventDrafts } = Todo.rename(
-        current,
-        event.payload.title,
-        now,
-      );
-      if (eventDrafts.length === 0) return { kind: "noop" };
-      return { kind: "applied", state: entity, eventDrafts };
+      return applied(Todo.rename(current, event.payload.title, now));
     }
     case "todo.deleted": {
       if (current === null) return { kind: "missing" };
-      return {
-        kind: "applied",
-        state: TodoState.tombstone(current.id, now),
-        eventDrafts: [TodoEvents.deleted(current.id, now)],
-      };
+      return applied(Todo.delete(current, now));
     }
   }
+}
+
+function applied(transition: {
+  entity: TodoState;
+  eventDrafts: readonly EventDraft<TodoEvent>[];
+}): ApplyResult {
+  if (transition.eventDrafts.length === 0) return { kind: "noop" };
+  return {
+    kind: "applied",
+    state: transition.entity,
+    eventDrafts: transition.eventDrafts,
+  };
 }

@@ -1,6 +1,6 @@
 import { createSerialQueue } from "@repo/core/lib/serialQueue";
 import type { ReplicaContainer } from "../di/types";
-import type { EventDecoderRegistry } from "../workers/eventRelayWorker";
+import type { EventDecoderRegistry } from "../events/registry";
 import { applyRemoteChange } from "./applyRemoteChange";
 import { bootstrap } from "./bootstrap";
 import type { SyncChange } from "./change";

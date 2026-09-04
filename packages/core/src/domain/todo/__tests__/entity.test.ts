@@ -4,8 +4,7 @@ import {
 } from "@repo/core/domain/error";
 import { describe, expect, it } from "vitest";
 import { Todo } from "../entity";
-import { TodoErrorCode } from "../errorCode";
-import { TodoId } from "../valueObject";
+import { TodoId, TodoTitle } from "../valueObject";
 
 // Centralised "now" so each test makes its time semantics explicit instead
 // of relying on `new Date()` ambient I/O. We use `new Date(0)` (the unix
@@ -17,30 +16,37 @@ const T0 = new Date(0);
 // the collision.
 const at = (ms: number) => new Date(T0.getTime() + ms);
 
-// Deterministic id helpers — id minting is no longer a domain concern, so
-// these tests pre-mint UUIDv7 strings and pass them in. The fixed prefix
-// keeps generated values readable in failure messages.
+// Deterministic id helpers — id minting is not a domain concern, so these
+// tests pre-mint UUIDv7 strings and pass them in. The fixed prefix keeps
+// generated values readable in failure messages.
 const ID_BASE = "00000000-0000-7000-8000-";
 const id = (n: number): TodoId =>
   TodoId.create(`${ID_BASE}${n.toString(16).padStart(12, "0")}`);
+const title = (raw: string): TodoTitle => TodoTitle.create(raw);
 
 describe("Todo.create", () => {
-  it("produces an active entity with the supplied TodoId", () => {
+  it("produces an active entity with the supplied value objects", () => {
     const todoId = id(1);
-    const { entity } = Todo.create({ id: todoId, title: "Buy milk" }, T0);
+    const { entity } = Todo.create(
+      { id: todoId, title: title("Buy milk") },
+      T0,
+    );
     expect(entity.status).toBe("active");
     expect(entity.id).toBe(todoId);
     expect(entity.title as unknown as string).toBe("Buy milk");
   });
 
   it("sets createdAt equal to updatedAt at creation time", () => {
-    const { entity } = Todo.create({ id: id(2), title: "Write docs" }, T0);
+    const { entity } = Todo.create(
+      { id: id(2), title: title("Write docs") },
+      T0,
+    );
     expect(entity.createdAt.getTime()).toBe(entity.updatedAt.getTime());
   });
 
   it("uses the provided `now` for both createdAt and updatedAt", () => {
     const { entity } = Todo.create(
-      { id: id(3), title: "Pinned time" },
+      { id: id(3), title: title("Pinned time") },
       at(123),
     );
     expect(entity.createdAt.getTime()).toBe(at(123).getTime());
@@ -48,13 +54,13 @@ describe("Todo.create", () => {
   });
 
   it("initializes version at 0", () => {
-    const { entity } = Todo.create({ id: id(4), title: "Fresh" }, T0);
+    const { entity } = Todo.create({ id: id(4), title: title("Fresh") }, T0);
     expect(entity.version).toBe(0);
   });
 
   it("emits a single TodoCreatedEvent draft with matching todoId, title, and occurredAt", () => {
     const { entity, eventDrafts } = Todo.create(
-      { id: id(5), title: "Buy milk" },
+      { id: id(5), title: title("Buy milk") },
       at(7),
     );
     expect(eventDrafts).toHaveLength(1);
@@ -70,54 +76,71 @@ describe("Todo.create", () => {
   });
 });
 
-describe("Todo.complete / Todo.reopen (narrowed transitions)", () => {
-  it("complete requires ActiveTodo and returns CompletedTodo", () => {
-    const { entity: active } = Todo.create({ id: id(10), title: "do it" }, T0);
-    const { entity: completed, eventDrafts } = Todo.complete(active, at(1));
-    expect(completed.status).toBe("completed");
-    expect(completed.version).toBe(active.version + 1);
-    const draft = eventDrafts[0];
-    if (!draft || draft.type !== "todo.toggled") {
-      expect.fail("expected a todo.toggled event");
-      return;
-    }
-    expect(draft.payload.completed).toBe(true);
-  });
-
-  it("reopen requires CompletedTodo and returns ActiveTodo", () => {
-    const { entity: active } = Todo.create({ id: id(20), title: "do it" }, T0);
-    const { entity: completed } = Todo.complete(active, at(1));
-    const { entity: reopened, eventDrafts } = Todo.reopen(completed, at(2));
-    expect(reopened.status).toBe("active");
-    expect(reopened.version).toBe(completed.version + 1);
-    const draft = eventDrafts[0];
-    if (!draft || draft.type !== "todo.toggled") {
-      expect.fail("expected a todo.toggled event");
-      return;
-    }
-    expect(draft.payload.completed).toBe(false);
-  });
-
-  it("complete then reopen returns to the original status", () => {
+describe("Todo.setStatus", () => {
+  it("completes an active todo, bumps the version and emits statusChanged", () => {
     const { entity: active } = Todo.create(
-      { id: id(30), title: "round trip" },
+      { id: id(10), title: title("do it") },
       T0,
     );
-    const { entity: completed } = Todo.complete(active, at(1));
-    const { entity: reopened } = Todo.reopen(completed, at(2));
-    expect(reopened.status).toBe(active.status);
-    // Each transition bumps version by 1 — round-trip lands at version 2.
-    expect(reopened.version).toBe(active.version + 2);
+    const { entity: completed, eventDrafts } = Todo.setStatus(
+      active,
+      "completed",
+      at(1),
+    );
+    expect(completed.status).toBe("completed");
+    expect(completed.version).toBe(active.version + 1);
+    expect(completed.updatedAt.getTime()).toBe(at(1).getTime());
+    const draft = eventDrafts[0];
+    if (!draft || draft.type !== "todo.statusChanged") {
+      expect.fail("expected a todo.statusChanged event");
+      return;
+    }
+    expect(draft.payload.status).toBe("completed");
+  });
+
+  it("reopens a completed todo", () => {
+    const { entity: active } = Todo.create(
+      { id: id(20), title: title("do it") },
+      T0,
+    );
+    const { entity: completed } = Todo.setStatus(active, "completed", at(1));
+    const { entity: reopened, eventDrafts } = Todo.setStatus(
+      completed,
+      "active",
+      at(2),
+    );
+    expect(reopened.status).toBe("active");
+    expect(reopened.version).toBe(completed.version + 1);
+    expect(eventDrafts[0]?.type).toBe("todo.statusChanged");
+  });
+
+  // Set semantics: the same call serves user intent and event replay, so
+  // asking for the status the todo already has must be a silent no-op.
+  it("is a no-op when the status already matches — same instance, no events", () => {
+    const { entity: active } = Todo.create(
+      { id: id(30), title: title("same") },
+      T0,
+    );
+    const { entity: same, eventDrafts } = Todo.setStatus(
+      active,
+      "active",
+      at(5),
+    );
+    expect(same).toBe(active);
+    expect(eventDrafts).toHaveLength(0);
   });
 });
 
 describe("Todo type guards", () => {
   it("isActive / isCompleted narrow correctly", () => {
-    const { entity: active } = Todo.create({ id: id(40), title: "guards" }, T0);
+    const { entity: active } = Todo.create(
+      { id: id(40), title: title("guards") },
+      T0,
+    );
     expect(Todo.isActive(active)).toBe(true);
     expect(Todo.isCompleted(active)).toBe(false);
 
-    const { entity: completed } = Todo.complete(active, at(1));
+    const { entity: completed } = Todo.setStatus(active, "completed", at(1));
     expect(Todo.isActive(completed)).toBe(false);
     expect(Todo.isCompleted(completed)).toBe(true);
   });
@@ -126,10 +149,14 @@ describe("Todo type guards", () => {
 describe("Todo.rename", () => {
   it("updates the title and advances updatedAt with a TodoRenamedEvent draft", () => {
     const { entity: original } = Todo.create(
-      { id: id(50), title: "Old name" },
+      { id: id(50), title: title("Old name") },
       T0,
     );
-    const { entity: next, eventDrafts } = Todo.rename(original, "New", at(2));
+    const { entity: next, eventDrafts } = Todo.rename(
+      original,
+      title("New"),
+      at(2),
+    );
 
     expect(next.title as unknown as string).toBe("New");
     expect(next.id).toBe(original.id);
@@ -150,24 +177,25 @@ describe("Todo.rename", () => {
 
   it("increments version by 1 when the title actually changes", () => {
     const { entity: original } = Todo.create(
-      { id: id(60), title: "Before" },
+      { id: id(60), title: title("Before") },
       T0,
     );
-    const { entity: next } = Todo.rename(original, "After", at(1));
+    const { entity: next } = Todo.rename(original, title("After"), at(1));
     expect(next.version).toBe(original.version + 1);
   });
 
-  it("is idempotent when the new title equals the current title (after normalization)", () => {
+  it("is idempotent when the new title equals the current title", () => {
     const { entity: original } = Todo.create(
-      { id: id(70), title: "Stable" },
+      { id: id(70), title: title("Stable") },
       T0,
     );
     // Even when called with a later "now", the no-op renaming must return
     // the same instance and not advance updatedAt — that's the contract that
-    // protects against spurious outbox traffic.
+    // protects against spurious outbox traffic. `TodoTitle.create` trims,
+    // so padding is already gone by the time the entity sees the value.
     const { entity: same, eventDrafts } = Todo.rename(
       original,
-      "  Stable  ",
+      title("  Stable  "),
       at(5),
     );
 
@@ -178,33 +206,37 @@ describe("Todo.rename", () => {
   });
 
   it("preserves the status variant when renaming a completed todo", () => {
-    const { entity: active } = Todo.create({ id: id(80), title: "A" }, T0);
-    const { entity: completed } = Todo.complete(active, at(1));
-    const { entity: renamed } = Todo.rename(completed, "B", at(2));
-    // At the type level `renamed` is inferred as CompletedTodo via the
-    // generic signature; at runtime `status` is unchanged.
+    const { entity: active } = Todo.create(
+      { id: id(80), title: title("A") },
+      T0,
+    );
+    const { entity: completed } = Todo.setStatus(active, "completed", at(1));
+    const { entity: renamed } = Todo.rename(completed, title("B"), at(2));
     expect(renamed.status).toBe("completed");
     expect(renamed.title as unknown as string).toBe("B");
   });
+});
 
-  // Locks in the "validate before idempotency" ordering: an invalid title is
-  // malformed input, not a no-op, so it must throw even when the current
-  // title is valid. Reversing the order (compare raw input first) would let
-  // malformed-but-equal inputs silently short-circuit.
-  it("throws BusinessRuleError(TitleEmpty) for invalid new title even when current title is valid", () => {
-    const { entity: original } = Todo.create(
-      { id: id(90), title: "valid" },
+describe("Todo.delete", () => {
+  it("returns the tombstone and the deleted draft stamped with the same instant", () => {
+    const { entity: todo } = Todo.create(
+      { id: id(85), title: title("bye") },
       T0,
     );
-    try {
-      Todo.rename(original, "   ", at(1));
-      expect.fail("should have thrown");
-    } catch (error) {
-      expect(isBusinessRuleError(error)).toBe(true);
-      if (isBusinessRuleError(error)) {
-        expect(error.code).toBe(TodoErrorCode.TitleEmpty);
-      }
+    const { entity: tombstone, eventDrafts } = Todo.delete(todo, at(3));
+    expect(tombstone).toEqual({
+      status: "deleted",
+      id: todo.id,
+      deletedAt: at(3),
+    });
+    expect(eventDrafts).toHaveLength(1);
+    const draft = eventDrafts[0];
+    if (!draft || draft.type !== "todo.deleted") {
+      expect.fail("expected a todo.deleted event");
+      return;
     }
+    expect(draft.payload.todoId).toBe(todo.id);
+    expect(draft.occurredAt.getTime()).toBe(tombstone.deletedAt.getTime());
   });
 });
 

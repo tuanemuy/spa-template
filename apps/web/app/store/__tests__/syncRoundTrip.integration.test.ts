@@ -118,7 +118,7 @@ describe("sync round trip through the server", () => {
       "B to see the rename",
     );
 
-    await b.actions.toggleTodo(id, true).isPersisted.promise;
+    await b.actions.setTodoStatus(id, "completed").isPersisted.promise;
     await waitFor(
       () => a.todos.collection.get(id)?.status === "completed",
       3_000,

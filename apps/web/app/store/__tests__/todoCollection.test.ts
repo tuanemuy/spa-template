@@ -2,10 +2,10 @@ import type { TodoReader } from "@repo/core/application/ports/todoReader";
 import type { TodoView } from "@repo/core/application/todo/view";
 import {
   TodoState as State,
+  Todo,
   type TodoState,
-} from "@repo/core/domain/todo/applyEvent";
-import { Todo } from "@repo/core/domain/todo/entity";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+} from "@repo/core/domain/todo/entity";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { createLiveQueryCollection, eq } from "@tanstack/db";
 import { describe, expect, it } from "vitest";
 import { createTodoStore } from "../todoCollection";
@@ -15,10 +15,11 @@ const ID_A = "00000000-0000-7000-8000-00000000000a";
 const ID_B = "00000000-0000-7000-8000-00000000000b";
 const ID_C = "00000000-0000-7000-8000-00000000000c";
 
-const seed = [
-  Todo.create({ id: TodoId.create(ID_A), title: "a" }, T0).entity,
-  Todo.create({ id: TodoId.create(ID_B), title: "b" }, T0).entity,
-];
+const live = (id: string, title: string) =>
+  Todo.create({ id: TodoId.create(id), title: TodoTitle.create(title) }, T0)
+    .entity;
+
+const seed = [live(ID_A, "a"), live(ID_B, "b")];
 
 /** In-memory `TodoReader` whose `findStates` answers from `states`. */
 function makeReader(states: Map<string, TodoState>): TodoReader {
@@ -33,7 +34,7 @@ function makeReader(states: Map<string, TodoState>): TodoReader {
 }
 
 async function makeStore(states = new Map<string, TodoState>()) {
-  const store = createTodoStore({ todoRepository: makeReader(states) });
+  const store = createTodoStore({ todoReader: makeReader(states) });
   await store.collection.preload();
   return store;
 }
@@ -85,13 +86,9 @@ describe("createTodoStore", () => {
 
   it("refresh re-reads the given ids: live rows upsert, tombstones and unknown ids delete", async () => {
     const states = new Map<string, TodoState>([
-      [
-        ID_A,
-        Todo.create({ id: TodoId.create(ID_A), title: "a (renamed)" }, T0)
-          .entity,
-      ],
+      [ID_A, live(ID_A, "a (renamed)")],
       [ID_B, State.tombstone(TodoId.create(ID_B), T0)],
-      [ID_C, Todo.create({ id: TodoId.create(ID_C), title: "c" }, T0).entity],
+      [ID_C, live(ID_C, "c")],
     ]);
     const store = await makeStore(states);
     const NEVER = "00000000-0000-7000-8000-00000000000d";

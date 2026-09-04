@@ -1,6 +1,5 @@
 import type { Todo } from "@repo/core/domain/todo/entity";
-
-export type TodoStatus = "active" | "completed";
+import type { TodoStatus } from "@repo/core/domain/todo/valueObject";
 
 /**
  * Outbound DTO. Every field is a primitive (or literal union), never a branded

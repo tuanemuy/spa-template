@@ -53,7 +53,6 @@ export class IndexedDbUnitOfWorkProvider implements UnitOfWorkProvider {
 
     const todoRepository = new IndexedDbTodoRepository(
       tx.objectStore("todos"),
-      this.clock,
       this.idGenerator,
     );
     const outbox = new IndexedDbOutboxRepository(

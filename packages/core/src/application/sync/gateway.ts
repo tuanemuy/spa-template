@@ -1,9 +1,6 @@
 import type { DomainEvent, EventId } from "@repo/core/domain/common/event";
 import type { SyncChange } from "./change";
 
-export type { SyncChange, TodoSnapshot } from "./change";
-export { SYNC_PROTOCOL_VERSION } from "./wire";
-
 /**
  * Per-event verdict from `POST /sync/push`. `retryable` covers "not yet"
  * (the aggregate's `created` has not arrived, a concurrent writer won the

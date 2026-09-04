@@ -2,12 +2,11 @@ import type {
   RelayContainer,
   ReplicaContainer,
 } from "@repo/core/application/di/types";
+import type { UnprocessedCounts } from "@repo/core/application/ports/outboxRepository";
 import { applyRemoteChange } from "@repo/core/application/sync/applyRemoteChange";
+import type { SyncChange } from "@repo/core/application/sync/change";
 import { createDownlink } from "@repo/core/application/sync/downlink";
-import type {
-  SyncChange,
-  SyncGateway,
-} from "@repo/core/application/sync/gateway";
+import type { SyncGateway } from "@repo/core/application/sync/gateway";
 import {
   createRelayDispatcher,
   type TransportState,
@@ -96,7 +95,6 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
   let unsubscribe: (() => void) | null = null;
 
   let transport: TransportState = "offline";
-  let halted = false;
   let kicked = false;
   let handoffRequested = false;
   let wake: (() => void) | null = null;
@@ -104,8 +102,13 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
 
   const onTransport = (state: TransportState): void => {
     transport = state;
-    if (state === "unauthorized" || state === "outdated") halted = true;
   };
+
+  // `unauthorized` / `outdated` are properties of this client, not of a
+  // request: nothing will succeed until the user signs in again or the
+  // build is reloaded, so the loop stops instead of retrying.
+  const halted = (): boolean =>
+    transport === "unauthorized" || transport === "outdated";
 
   const announceChanged = (aggregateIds: readonly string[]): void => {
     if (aggregateIds.length === 0) return;
@@ -148,22 +151,23 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
       };
     });
 
-  async function refreshStatus(): Promise<void> {
+  async function readStatus(): Promise<UnprocessedCounts> {
     const counts = await outboxRepository.countUnprocessed();
     const quarantined = await outboxRepository.listQuarantined();
     status.set({ pending: counts.pending, quarantined });
+    return counts;
   }
 
+  // The leader's version of `readStatus`: it also owns the transport
+  // state and tells the other tabs.
   async function publishStatus(): Promise<void> {
-    const counts = await outboxRepository.countUnprocessed();
-    const quarantined = await outboxRepository.listQuarantined();
-    status.set({ state: transport, pending: counts.pending, quarantined });
-    channel.post({
-      type: "status",
-      state: transport,
-      pending: counts.pending,
-      quarantined: counts.quarantined,
-    });
+    const counts = await readStatus();
+    status.set({ state: transport });
+    channel.post({ type: "status", state: transport, ...counts });
+  }
+
+  async function refreshStatus(): Promise<void> {
+    await readStatus();
   }
 
   async function maybePrune(now: number): Promise<void> {
@@ -202,9 +206,9 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
           await rollBackRejected(permanent);
         },
       });
-      if (!halted && !downlink.isConnected()) {
+      if (!halted() && !downlink.isConnected()) {
         await downlink.connect();
-        if (!halted && !downlink.isConnected()) await downlink.catchUp();
+        if (!halted() && !downlink.isConnected()) await downlink.catchUp();
       }
       await maybePrune(container.clock.now().getTime());
     } catch (cause) {
@@ -225,7 +229,7 @@ export function createRelayRunner(deps: RelayRunnerDeps): RelayRunner {
         if (!lease.isHeld()) return "lost";
         kicked = false;
         await tick();
-        if (halted) return "halted";
+        if (halted()) return "halted";
         // `stop()` during the tick found no waiter to wake.
         if (stopped) return "stopped";
         if (handoffRequested && deps.visibility() === "hidden") {

@@ -43,7 +43,7 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 ### 残す
 
 - `packages/core/src/domain/`、`application/`（usecase・ports・errors・events・workers）、`lib/`
-- `packages/core/src/adapters/libsql/` と `adapters/node/`（同期サーバーの永続化と in-process relay）
+- `packages/core/src/adapters/libsql/`（同期サーバーの永続化。usecase 側の UoW / outbox は Phase 8 で削除）
 - domain / application の unit test と libSQL の integration test
 - Biome / vitest / tsgo のツーリング
 
@@ -59,7 +59,7 @@ UI が参照するデータベースをブラウザ内（IndexedDB）に置き�
 
 ### 新設
 
-- `packages/core/src/domain/todo/applyEvent.ts` — `TodoTombstone`、`TodoState`、`applyTodoEvent`
+- `packages/core/src/domain/todo/applyEvent.ts` — `applyTodoEvent`（`TodoTombstone` / `TodoState` は Phase 8 で `entity.ts` に移動）
 - `packages/core/src/adapters/indexeddb/` — `client`、`todoRepository`、`outboxRepository`、`syncMetaRepository`、`unitOfWork`
 - `packages/core/src/application/sync/` — `gateway`（`SyncGateway` port、`SyncChange`、`SYNC_PROTOCOL_VERSION`）、`applyPushedEvent`、`applyRemoteChange`、`bootstrap`、`relayDispatcher`
 - `packages/core/src/application/di/browser.ts` — `BrowserContainer`
@@ -88,8 +88,7 @@ TanStack DB は UI が購読する read model であり presentation 層に属�
 ### コンテナ
 
 - `RelayContainer = SharedDeps & { outboxRepository }`。`processOutboxEvents` と `pruneOutbox` はこれを受け取る。
-- `WorkerContainer = RelayContainer & { idempotencyStore }`。
-- `BrowserContainer = RequestContainer & RelayContainer & { todoRepository, syncMetaRepository }`。`todoRepository` は collection のハイドレートと再読に使う read-only 参照。
+- `BrowserContainer = RequestContainer & RelayContainer & ReplicaContainer & { todoReader }`。`todoReader` は collection のハイドレートと再読に使う read-only 参照（Phase 8 で `todoRepository` から改名）。
 
 ### usecase
 
@@ -371,3 +370,16 @@ CLAUDE.md の Frontend / Reference runtimes 節と `docs/frontend_implementation
 - Key concepts に「競合の意味論は domain の純粋関数が決め、同期層は順序と配送だけを担う」「同期サーバーは単一ライター」「IDB UoW は throw で abort する」を加える。
 - Reference runtimes 節は削除し、ブラウザランタイムと同期サーバーの 2 つの entry point を記述する。
 - Principles / Architecture / Error handling の各節はそのまま有効である。
+
+### Phase 8: テンプレートとしての整理（完了）
+
+Phase 7 までで動くものが揃ったので、テンプレートとして読まれる前提で「使われていないもの」と「同じ判断が複数箇所にあるもの」を消した。
+
+- **libSQL の usecase パスを削除。** `adapters/libsql/unitOfWork.ts`、`pendingBatch.ts`、`repositories/{todoRepository,outboxRepository,idempotencyStore}.ts`、`_occ_guard` / `outbox_events` テーブル、`adapters/node/`、`ports/idempotencyStore.ts`、`WorkerContainer`。migration は履歴ごと捨てて `0000` 1 本に作り直した（テンプレートに既存データベースはない。Phase 2 / 4 の `0001` / `0002` への言及は当時の記録）。同期サーバーが使うのは `LibsqlSyncStore` だけで、それ以外はテストと docs からしか参照されていなかった。usecase の integration test は IndexedDB adapter（`fake-indexeddb`）の上で走らせる。
+- **状態遷移をエンティティに一本化。** `Todo.setStatus` / `Todo.rename` / `Todo.delete` が唯一の遷移で、変化がなければ `eventDrafts: []` を返す。usecase も `applyTodoEvent` もこれを呼ぶだけになり、削除の `deletedAt` は event の `occurredAt` と同じ `now` になる（以前は adapter の `Clock` が別の値を打っていた）。`TodoRepository.delete` は domain が作った `TodoTombstone` を受け取る（`TransactionalRepository<TEntity, TId, TDeleted>`）。`TodoState` / `TodoTombstone` は `entity.ts` に移動。
+- **エンティティ操作は VO を受け取る。** `Todo.create({ id: TodoId, title: TodoTitle })`、`Todo.rename(todo, title: TodoTitle)`。VO の構築は usecase の境界（トランザクションの外）で行う。生の値を受けるのは `reconstruct` と event decoder だけ。
+- **status の語彙を統一。** `TODO_STATUSES` タプルを VO に置き、`TodoStatus` 型・zod の `z.enum`・`TodoView` がそこから派生する。event は `todo.toggled { completed: boolean }` から `todo.statusChanged { status }` に、action は `toggleTodo(id, completed)` から `setTodoStatus(id, status)` に変えた。boolean が存在するのはチェックボックスの DOM 境界だけ。
+- **decoder registry を `application/events/registry.ts` に切り出し。** `application/sync/` が `workers/` に依存する逆向きの import を解消し、`findDecoder` が string キーの lookup を一箇所に閉じ込める。
+- **relay worker を純粋関数に分解。** `processOutboxBatch` は claim → `decodeEntries` → dispatch → `reconcile`（outcome を行の disposition に写す）→ `planFinalize`（`finalize` の引数と `onFinalized` の内容を作る）→ finalize。`reconcile` と `planFinalize` は export された純粋関数。
+- **型で言い切る小物。** `foldPending<TBase extends TodoState | null>` で `state ?? base` のコメント頼みを消した。`relayRunner` の `halted` は `transport` から導出する。`sync/gateway.ts` の re-export（ミニ barrel）を消し、`SyncChange` は `sync/change.ts` から import する。
+- **presentation と domain の線引き。** presentation は domain の型・定数・述語を読んでよく（`TodoTitle.maxLength` を zod schema と `maxLength` 属性が共有する）、遷移は usecase 経由のみ。CLAUDE.md に明文化した。

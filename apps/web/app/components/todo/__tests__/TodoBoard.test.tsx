@@ -122,7 +122,7 @@ describe("TodoBoard", () => {
     const rows = await runtime.todos.collection.toArrayWhenReady();
     expect(rows.find((row) => row.id === ID_A)?.status).toBe("completed");
 
-    const persisted = await runtime.container.todoRepository.findAll();
+    const persisted = await runtime.container.todoReader.findAll();
     expect(persisted.find((todo) => todo.id === ID_A)?.status).toBe(
       "completed",
     );
@@ -145,7 +145,7 @@ describe("TodoBoard", () => {
     expect(selectedRow()?.textContent).toContain("gamma");
     await flush();
 
-    const persisted = await runtime.container.todoRepository.findAll();
+    const persisted = await runtime.container.todoReader.findAll();
     expect(persisted.map((t) => t.title).sort()).toEqual([
       "alpha",
       "beta",
@@ -166,7 +166,7 @@ describe("TodoBoard", () => {
     expect(screen.getByLabelText("alpha prime")).toBeTruthy();
     await flush();
 
-    const persisted = await runtime.container.todoRepository.findAll();
+    const persisted = await runtime.container.todoReader.findAll();
     expect(persisted.find((t) => t.id === ID_A)?.title).toBe("alpha prime");
     const outbox = await runtime.container.outboxRepository.countUnprocessed();
     expect(outbox.pending).toBe(3);
@@ -181,7 +181,7 @@ describe("TodoBoard", () => {
     expect(screen.queryByLabelText("beta")).toBeNull();
     await flush();
 
-    const persisted = await runtime.container.todoRepository.findAll();
+    const persisted = await runtime.container.todoReader.findAll();
     expect(persisted.map((t) => t.id)).toEqual([ID_A]);
     expect(runtime.todos.collection.has(ID_B)).toBe(false);
   });
@@ -208,7 +208,8 @@ describe("TodoBoard", () => {
 
     const before = new Map(renders);
     await act(async () => {
-      await runtime.actions.toggleTodo(ID_A, true).isPersisted.promise;
+      await runtime.actions.setTodoStatus(ID_A, "completed").isPersisted
+        .promise;
     });
     await flush();
 
@@ -235,7 +236,7 @@ describe("TodoBoard", () => {
         true,
       );
       await flush();
-      const persisted = await runtime.container.todoRepository.findAll();
+      const persisted = await runtime.container.todoReader.findAll();
       expect(persisted.find((t) => t.id === ID_B)?.status).toBe("completed");
 
       press("x");
@@ -276,7 +277,7 @@ describe("TodoBoard", () => {
       expect(selectedRow()?.textContent).toContain("alpha");
       await flush();
 
-      const persisted = await runtime.container.todoRepository.findAll();
+      const persisted = await runtime.container.todoReader.findAll();
       expect(persisted.map((t) => t.id)).toEqual([ID_A]);
 
       press("Backspace");

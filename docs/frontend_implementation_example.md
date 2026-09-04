@@ -102,7 +102,7 @@ createRoot(document.getElementById("root")!).render(
 
 ### The collection
 
-`createTodoStore(deps)` wraps a TanStack DB collection whose sync function hydrates from `todoRepository.findAll()` once, then stays open. It exposes four write paths, and only these:
+`createTodoStore(deps)` wraps a TanStack DB collection whose sync function hydrates from `todoReader.findAll()` once, then stays open. It exposes four write paths, and only these:
 
 | method | called by | meaning |
 | --- | --- | --- |
@@ -165,19 +165,21 @@ export function TodoBoard() {
 ### The action
 
 ```ts
-const toggle = createOptimisticAction<{ id: string; completed: boolean }>({
-  onMutate: ({ id, completed }) => {
+const setStatus = createOptimisticAction<{ id: string; status: TodoStatus }>({
+  onMutate: ({ id, status }) => {
     todos.collection.update(id, (draft) => {
-      draft.status = completed ? "completed" : "active";
+      draft.status = status;
     });
   },
-  mutationFn: async ({ id, completed }) => {
-    const { todo } = await changeTodoStatus({ container, input: { id, status: completed ? "completed" : "active" } });
+  mutationFn: async ({ id, status }) => {
+    const { todo } = await changeTodoStatus({ container, input: { id, status } });
     todos.confirm([todo]);
     committed(id);
   },
 });
 ```
+
+The action speaks the domain's vocabulary (`TodoStatus`, imported as a type from the domain) rather than inventing a boolean: the checkbox in `TodoItem` is the one place a boolean exists, and it converts at the DOM edge. Presentation may read domain types, constants and predicates like this; what it never does is run a transition — `Todo.setStatus` is the usecase's to call.
 
 `onMutate` runs synchronously — the UI has already re-rendered by the time `mutationFn` starts. `mutationFn` runs the usecase, which is one IndexedDB `readwrite` transaction over `todos` + `outbox`, then publishes the committed row. If it throws, TanStack DB rolls the overlay back and the transaction's `isPersisted` promise rejects.
 
@@ -199,7 +201,9 @@ Every returned transaction passes through `observe`, which attaches a no-op `cat
 ```tsx
 const onToggle = (checked: boolean) => {
   setError(null);
-  actions.toggleTodo(id, checked).isPersisted.promise.catch(report);
+  actions
+    .setTodoStatus(id, checked ? "completed" : "active")
+    .isPersisted.promise.catch(report);
 };
 ```
 
@@ -227,12 +231,11 @@ const onDelete = useCallback((id: string) => {
 
 ### Input validation
 
-The transport boundary in the browser is form input and URL params — nothing else. Shape and size are checked with a zod schema next to the component; business invariants are re-checked by the value objects when the usecase runs.
+The transport boundary in the browser is form input and URL params — nothing else. Shape and size are checked with a zod schema next to the component; business invariants are re-checked by the value objects when the usecase runs. The bound the schema checks is the value object's own constant, so the two cannot drift, and the `maxLength` attribute on the input reads the same one.
 
 ```ts
 // components/todo/schema.ts
-export const TODO_TITLE_MAX_LENGTH = 140;
-const title = z.string().trim().min(1).max(TODO_TITLE_MAX_LENGTH);
+const title = z.string().trim().min(1).max(TodoTitle.maxLength);
 export const createTodoSchema = z.object({ title });
 
 // in the component

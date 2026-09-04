@@ -1,3 +1,4 @@
+import { TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { type FormEvent, useId, useRef, useState } from "react";
 import { useCommands } from "@/commands/context";
 import { Kbd } from "@/components/ui/Kbd";
@@ -9,7 +10,7 @@ import {
 import { validateInput } from "@/presentation/validator";
 import { useRuntime } from "@/store/context";
 import { useTodoListUi } from "@/store/todoListUi";
-import { createTodoSchema, TODO_TITLE_MAX_LENGTH } from "../schema";
+import { createTodoSchema } from "../schema";
 
 const validateCreateTodo = validateInput(createTodoSchema);
 
@@ -86,7 +87,7 @@ export function CreateTodoForm() {
         onKeyDown={(event) => {
           if (event.key === "Escape") event.currentTarget.blur();
         }}
-        maxLength={TODO_TITLE_MAX_LENGTH}
+        maxLength={TodoTitle.maxLength}
         required
         aria-invalid={titleFieldErrors !== undefined}
         aria-describedby={titleErrorMessage !== "" ? titleErrorId : undefined}

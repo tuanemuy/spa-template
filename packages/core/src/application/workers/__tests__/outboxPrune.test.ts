@@ -1,4 +1,4 @@
-import type { WorkerContainer } from "@repo/core/application/di/types";
+import type { RelayContainer } from "@repo/core/application/di/types";
 import type { Clock } from "@repo/core/application/ports/clock";
 import type { OutboxRepository } from "@repo/core/application/ports/outboxRepository";
 import { describe, expect, it, vi } from "vitest";
@@ -48,16 +48,13 @@ function makeStubOutboxRepository({
   };
 }
 
-function makeContainer(overrides: Partial<WorkerContainer>): WorkerContainer {
+function makeContainer(overrides: Partial<RelayContainer>): RelayContainer {
   // The worker reaches for `clock`, `logger`, `outboxRepository`. The
   // remaining shared deps are stubbed at minimal viable shape since
   // they aren't observed by `pruneOutbox`.
   return {
     outboxRepository:
       overrides.outboxRepository ?? makeStubOutboxRepository({ deleted: 0 }),
-    idempotencyStore: {
-      markProcessed: vi.fn(async () => ({ alreadyProcessed: false })),
-    },
     clock: overrides.clock ?? { now: () => new Date(0) },
     idGenerator: {
       next: () => "00000000-0000-7000-8000-000000000000",

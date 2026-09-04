@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { type ApplyResult, applyTodoEvent, TodoState } from "../applyEvent";
-import { Todo } from "../entity";
+import { type ApplyResult, applyTodoEvent } from "../applyEvent";
+import { Todo, TodoState } from "../entity";
 import type { TodoEvent } from "../events";
 import { TodoId, TodoTitle } from "../valueObject";
 
@@ -28,8 +28,11 @@ const created = event("todo.created", {
   todoId: ID,
   title: TodoTitle.create("write tests"),
 });
-const completed = event("todo.toggled", { todoId: ID, completed: true });
-const reopened = event("todo.toggled", { todoId: ID, completed: false });
+const completed = event("todo.statusChanged", {
+  todoId: ID,
+  status: "completed",
+});
+const reopened = event("todo.statusChanged", { todoId: ID, status: "active" });
 const renamed = event("todo.renamed", {
   todoId: ID,
   title: TodoTitle.create("renamed"),
@@ -42,8 +45,8 @@ function applied(result: ApplyResult) {
   return result;
 }
 
-function activeTodo(): Todo {
-  return Todo.create({ id: ID, title: "write tests" }, T0).entity;
+function activeTodo(id = ID): Todo {
+  return Todo.create({ id, title: TodoTitle.create("write tests") }, T0).entity;
 }
 
 describe("applyTodoEvent: created", () => {
@@ -65,7 +68,7 @@ describe("applyTodoEvent: created", () => {
   });
 });
 
-describe("applyTodoEvent: toggled", () => {
+describe("applyTodoEvent: statusChanged", () => {
   it("reports missing when the aggregate has no state yet", () => {
     expect(applyTodoEvent(null, completed, at(1))).toEqual({
       kind: "missing",
@@ -79,7 +82,9 @@ describe("applyTodoEvent: toggled", () => {
       expect(result.state.version).toBe(1);
       expect(result.state.updatedAt).toEqual(at(1));
     }
-    expect(result.eventDrafts.map((d) => d.type)).toEqual(["todo.toggled"]);
+    expect(result.eventDrafts.map((d) => d.type)).toEqual([
+      "todo.statusChanged",
+    ]);
   });
 
   it("is a noop when the status already matches (set semantics)", () => {
@@ -139,7 +144,7 @@ describe("applyTodoEvent: deleted", () => {
 });
 
 describe("applyTodoEvent: different fields commute", () => {
-  it("toggle then rename converges with rename then toggle", () => {
+  it("status then rename converges with rename then status", () => {
     const a1 = applied(applyTodoEvent(activeTodo(), completed, at(1)));
     const a2 = applied(applyTodoEvent(a1.state, renamed, at(2)));
 
@@ -155,8 +160,9 @@ describe("applyTodoEvent: different fields commute", () => {
   });
 
   it("does not touch other aggregates' ids", () => {
-    const other = Todo.create({ id: OTHER_ID, title: "other" }, T0).entity;
-    const result = applied(applyTodoEvent(other, completed, at(1)));
+    const result = applied(
+      applyTodoEvent(activeTodo(OTHER_ID), completed, at(1)),
+    );
     expect(result.state.id).toBe(OTHER_ID);
   });
 });

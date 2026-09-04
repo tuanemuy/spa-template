@@ -10,12 +10,10 @@ import type {
 import type { SyncChange } from "@repo/core/application/sync/change";
 import type { EventId } from "@repo/core/domain/common/event";
 import { isRehydrationError } from "@repo/core/domain/error";
-import { TodoState } from "@repo/core/domain/todo/applyEvent";
-import { Todo } from "@repo/core/domain/todo/entity";
+import { Todo, TodoState } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { and, asc, eq, gt, isNotNull, isNull, lt } from "drizzle-orm";
 import type { Database } from "../client";
-import type { TxExecutor } from "../pendingBatch";
 import {
   processedEvents,
   SYNC_STATE_PRUNED_SEQ,
@@ -27,6 +25,12 @@ import { withWriteLock } from "../writeLock";
 import { mapDbError } from "./helpers";
 
 type TodoRow = typeof todos.$inferSelect;
+
+/**
+ * Common surface of the Drizzle handle and a `LibSQLTransaction`, so the
+ * same query helpers run inside `apply`'s transaction and outside it.
+ */
+type TxExecutor = Pick<Database, "select" | "insert" | "update" | "delete">;
 
 function rowToState(row: TodoRow, idGenerator: IdGenerator): TodoState {
   if (!idGenerator.validate(row.id)) {

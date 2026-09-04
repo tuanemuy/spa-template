@@ -1,4 +1,4 @@
-import { TodoEvents } from "@repo/core/domain/todo/events";
+import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { NotFoundError } from "../errors";
 import type { ServiceArgs } from "../types";
@@ -23,8 +23,9 @@ export async function deleteTodo({
           `Todo not found: ${input.id}`,
         );
       }
-      await todoRepository.delete(found.entity.id, found.expectedVersion);
-      collectEvents([TodoEvents.deleted(found.entity.id, now)]);
+      const { entity: tombstone, eventDrafts } = Todo.delete(found.entity, now);
+      await todoRepository.delete(tombstone, found.expectedVersion);
+      collectEvents(eventDrafts);
     },
   );
 }

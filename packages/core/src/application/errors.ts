@@ -1,7 +1,5 @@
 import { CodedError, type SerializedErrorBase } from "@repo/core/lib/error";
 
-export type { FieldErrors } from "@repo/core/lib/error";
-
 export type SerializedNotFoundError = SerializedErrorBase & {
   kind: "notFound";
 };

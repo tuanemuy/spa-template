@@ -1,6 +1,6 @@
 import type { BrowserContainer } from "@repo/core/application/di/types";
 import { type TodoView, toTodoView } from "@repo/core/application/todo/view";
-import { TodoState } from "@repo/core/domain/todo/applyEvent";
+import { TodoState } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { type Collection, createCollection } from "@tanstack/db";
 
@@ -36,7 +36,7 @@ export type TodoStore = Readonly<{
   reload: () => Promise<void>;
 }>;
 
-export type TodoStoreDeps = Pick<BrowserContainer, "todoRepository">;
+export type TodoStoreDeps = Pick<BrowserContainer, "todoReader">;
 
 export function createTodoStore(deps: TodoStoreDeps): TodoStore {
   let writer: SyncWriter | null = null;
@@ -51,7 +51,7 @@ export function createTodoStore(deps: TodoStoreDeps): TodoStore {
         // `update` on an absent key is an upsert. Hydration uses it too so
         // a row confirmed while `findAll` was still in flight is merged
         // rather than rejected as a duplicate insert.
-        deps.todoRepository.findAll().then(
+        deps.todoReader.findAll().then(
           (todos) => {
             begin();
             for (const todo of todos) {
@@ -101,7 +101,7 @@ export function createTodoStore(deps: TodoStoreDeps): TodoStore {
       ),
     refresh: async (ids) => {
       if (ids.length === 0) return;
-      const states = await deps.todoRepository.findStates(
+      const states = await deps.todoReader.findStates(
         ids.map((id) => TodoId.create(id)),
       );
       const live = new Map<string, TodoView>();
@@ -121,7 +121,7 @@ export function createTodoStore(deps: TodoStoreDeps): TodoStore {
       );
     },
     reload: async () => {
-      const todos = await deps.todoRepository.findAll();
+      const todos = await deps.todoReader.findAll();
       const next = new Set<string>(todos.map((todo) => todo.id));
       const writes: Parameters<SyncWriter["write"]>[0][] = [];
       for (const key of collection.keys()) {

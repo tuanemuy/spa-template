@@ -1,14 +1,14 @@
-import { SystemError, SystemErrorCode } from "@repo/core/application/errors";
 import type { Version } from "@repo/core/domain/common/version";
 import { isRehydrationError } from "@repo/core/domain/error";
-import { TodoState } from "@repo/core/domain/todo/applyEvent";
-import { Todo } from "@repo/core/domain/todo/entity";
+import { Todo, TodoState } from "@repo/core/domain/todo/entity";
+import type { TodoStatus } from "@repo/core/domain/todo/valueObject";
+import { SystemError, SystemErrorCode } from "../errors";
 
 /** At-rest primitive projection of a live todo as the server holds it. */
 export type TodoSnapshot = Readonly<{
   id: string;
   title: string;
-  status: "active" | "completed";
+  status: TodoStatus;
   createdAt: number;
   updatedAt: number;
 }>;

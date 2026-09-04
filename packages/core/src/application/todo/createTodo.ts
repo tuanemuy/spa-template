@@ -1,6 +1,7 @@
 import { BusinessRuleError } from "@repo/core/domain/error";
 import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoErrorCode } from "@repo/core/domain/todo/errorCode";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import type { ServiceArgs } from "../types";
 import { type TodoView, toTodoView } from "./view";
 
@@ -34,7 +35,7 @@ export async function createTodo({
   }
   const now = container.clock.now();
   const { entity: todo, eventDrafts } = Todo.create(
-    { id: input.id, title: input.title },
+    { id: TodoId.create(input.id), title: TodoTitle.create(input.title) },
     now,
   );
 

@@ -30,7 +30,7 @@ function eventsFor(id: string): readonly TodoEvent[] {
         TodoTitle.create("over the wire"),
         new Date(1_000),
       ),
-      TodoEvents.toggled(todoId, true, new Date(2_000)),
+      TodoEvents.statusChanged(todoId, "completed", new Date(2_000)),
     ],
     () => EventId.create(ids.next()),
   );

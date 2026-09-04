@@ -1,8 +1,6 @@
 import { BusinessRuleError } from "@repo/core/domain/error";
 import { TodoErrorCode } from "./errorCode";
 
-const TODO_TITLE_MAX_LENGTH = 140;
-
 declare const todoIdBrand: unique symbol;
 declare const todoTitleBrand: unique symbol;
 
@@ -25,7 +23,14 @@ export const TodoId = {
 
 export type TodoTitle = string & { readonly [todoTitleBrand]: true };
 
+const TODO_TITLE_MAX_LENGTH = 140;
+
 export const TodoTitle = {
+  /**
+   * The business upper bound. Transport schemas reuse it so the shape
+   * check at the boundary and the invariant here cannot drift apart.
+   */
+  maxLength: TODO_TITLE_MAX_LENGTH,
   create: (raw: string): TodoTitle => {
     const trimmed = raw.trim();
     if (trimmed.length === 0) {
@@ -44,16 +49,23 @@ export const TodoTitle = {
   },
 };
 
-export type TodoStatus = "active" | "completed";
+/**
+ * The single source for the status literals. Every schema that carries a
+ * status on the wire or at rest (`z.enum(TODO_STATUSES)`) and every type
+ * that names it (`TodoStatus`) derives from this tuple.
+ */
+export const TODO_STATUSES = ["active", "completed"] as const;
+
+export type TodoStatus = (typeof TODO_STATUSES)[number];
 
 export const TodoStatus = {
   create: (raw: string): TodoStatus => {
-    if (raw !== "active" && raw !== "completed") {
+    if (!(TODO_STATUSES as readonly string[]).includes(raw)) {
       throw new BusinessRuleError(
         TodoErrorCode.InvalidStatus,
         `Invalid todo status: ${raw}`,
       );
     }
-    return raw;
+    return raw as TodoStatus;
   },
 };

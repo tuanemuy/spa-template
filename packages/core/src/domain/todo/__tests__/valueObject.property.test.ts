@@ -12,7 +12,7 @@ import { TodoId, TodoTitle } from "../valueObject";
  * normalization, UUIDv7 acceptance.
  */
 
-const TODO_TITLE_MAX_LENGTH = 140;
+const TODO_TITLE_MAX_LENGTH = TodoTitle.maxLength;
 
 describe("TodoTitle.create (property)", () => {
   it("accepts any string whose trimmed length is in [1, 140]", () => {

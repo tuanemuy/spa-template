@@ -16,7 +16,7 @@ const todoId = TodoId.create(ids.next());
 const events = attachEventIds<TodoEvent>(
   [
     TodoEvents.created(todoId, TodoTitle.create("a"), T0),
-    TodoEvents.toggled(todoId, true, T0),
+    TodoEvents.statusChanged(todoId, "completed", T0),
     TodoEvents.renamed(todoId, TodoTitle.create("b"), T0),
     TodoEvents.deleted(todoId, T0),
   ],

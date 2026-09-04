@@ -1,11 +1,14 @@
-import * as schema from "@repo/core/adapters/libsql/schema";
+import {
+  readOutboxRows,
+  setupTestContainer,
+} from "@repo/core/adapters/indexeddb/__tests__/helpers";
+import type { IndexedDbDatabase } from "@repo/core/adapters/indexeddb/client";
+import type { OutboxRowInsert } from "@repo/core/adapters/indexeddb/schema";
 import type { DomainEvent } from "@repo/core/domain/common/event";
 import { TodoEvents } from "@repo/core/domain/todo/events";
 import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
-import { asc, isNull } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { FakeIdGenerator, FakeLogger } from "../../__tests__/fakes";
-import { setupTestContainer } from "../../__tests__/helpers";
 import { changeTodoStatus } from "../../todo/changeTodoStatus";
 import { createTodo } from "../../todo/createTodo";
 import { deleteTodo } from "../../todo/deleteTodo";
@@ -15,7 +18,7 @@ const T0 = new Date(0);
 
 // A `FakeIdGenerator` shared across the file feeds deterministic `TodoId`s.
 // Outbox event ids are minted by the container's UoW when drafts are
-// buffered — tests no longer thread `EventId` through manually.
+// buffered — tests do not thread `EventId` through manually.
 const ids = new FakeIdGenerator();
 const nextTodoId = (): TodoId => TodoId.create(ids.next());
 
@@ -33,11 +36,38 @@ const makeAllFail = (error: Error): EventDispatcher =>
     })),
   );
 
+/** Inserts a raw row the way a foreign build might have written it. */
+function insertRow(
+  db: IndexedDbDatabase,
+  row: Pick<OutboxRowInsert, "id" | "type" | "aggregateId" | "payload"> &
+    Partial<Pick<OutboxRowInsert, "attempts">>,
+): Promise<number> {
+  return db.add("outbox", {
+    occurredAt: 0,
+    createdAt: 0,
+    processedAt: null,
+    attempts: 0,
+    lastError: null,
+    nextAttemptAt: null,
+    failedAt: null,
+    claimedAt: null,
+    claimedBy: null,
+    ...row,
+  });
+}
+
+const dispatchedEvents = (dispatch: EventDispatcher) =>
+  (
+    dispatch as unknown as {
+      mock: { calls: ReadonlyArray<readonly unknown[]> };
+    }
+  ).mock.calls[0]?.[0] as ReadonlyArray<{ type: string; payload: unknown }>;
+
 describe("processOutboxEvents", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
   it("dispatches decoded events with branded payloads and marks rows processed", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const { todo: a } = await createTodo({
       container,
@@ -49,10 +79,7 @@ describe("processOutboxEvents", () => {
     });
     await deleteTodo({ container, input: { id: a.id } });
 
-    const beforeRows = await container.db
-      .select()
-      .from(schema.outboxEvents)
-      .orderBy(asc(schema.outboxEvents.createdAt));
+    const beforeRows = await readOutboxRows(db);
     expect(beforeRows).toHaveLength(3);
     expect(beforeRows.every((r) => r.processedAt === null)).toBe(true);
 
@@ -62,39 +89,31 @@ describe("processOutboxEvents", () => {
     expect(processed).toBe(3);
     expect(dispatch).toHaveBeenCalledTimes(1);
 
-    const calls = (
-      dispatch as unknown as {
-        mock: { calls: ReadonlyArray<readonly unknown[]> };
-      }
-    ).mock.calls;
-    const events = calls[0]?.[0] as ReadonlyArray<{
-      type: string;
-      payload: unknown;
-    }>;
+    const events = dispatchedEvents(dispatch);
     expect(events.map((e) => e.type)).toEqual([
       "todo.created",
-      "todo.toggled",
+      "todo.statusChanged",
       "todo.deleted",
     ]);
 
     const created = events[0]?.payload as { todoId: string; title: string };
     expect(created.todoId).toBe(a.id);
     expect(created.title).toBe("A");
-    const toggled = events[1]?.payload as {
+    const statusChanged = events[1]?.payload as {
       todoId: string;
-      completed: boolean;
+      status: string;
     };
-    expect(toggled.todoId).toBe(a.id);
-    expect(toggled.completed).toBe(true);
+    expect(statusChanged.todoId).toBe(a.id);
+    expect(statusChanged.status).toBe("completed");
     const deleted = events[2]?.payload as { todoId: string };
     expect(deleted.todoId).toBe(a.id);
 
-    const afterRows = await container.db.select().from(schema.outboxEvents);
+    const afterRows = await readOutboxRows(db);
     expect(afterRows.every((r) => r.processedAt !== null)).toBe(true);
   });
 
   it("returns 0 and does not call the dispatcher when there is nothing to do", async () => {
-    const container = getContainer();
+    const { container } = get();
     const dispatch = makeAllSucceed();
     const { processed } = await processOutboxEvents(container, dispatch);
     expect(processed).toBe(0);
@@ -102,7 +121,7 @@ describe("processOutboxEvents", () => {
   });
 
   it("respects the batchSize option", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const title = TodoTitle.create("batched");
     // Three aggregates: the cap applies across aggregates, never inside
     // one (an aggregate's events are always claimed together).
@@ -125,29 +144,21 @@ describe("processOutboxEvents", () => {
 
     expect(processed).toBe(2);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    const calls = (
-      dispatch as unknown as {
-        mock: { calls: ReadonlyArray<readonly unknown[]> };
-      }
-    ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(2);
-    const pending = await container.db
-      .select({ id: schema.outboxEvents.id })
-      .from(schema.outboxEvents)
-      .where(isNull(schema.outboxEvents.processedAt));
+    expect(dispatchedEvents(dispatch)).toHaveLength(2);
+    const pending = (await readOutboxRows(db)).filter(
+      (row) => row.processedAt === null,
+    );
     expect(pending).toHaveLength(1);
   });
 
   it("skips events whose type has no registered decoder, keeps batch moving", async () => {
-    const container = getContainer();
-
-    await container.db.insert(schema.outboxEvents).values({
-      id: "01950000-0000-7000-8000-000000000001",
-      eventType: "mystery.happened",
-      aggregateId: "01950000-0000-7000-8000-000000000001",
+    const { container, db } = get();
+    const id = "01950000-0000-7000-8000-000000000001";
+    await insertRow(db, {
+      id,
+      type: "mystery.happened",
+      aggregateId: id,
       payload: {},
-      occurredAt: new Date(),
-      createdAt: new Date(),
     });
 
     const dispatch = makeAllSucceed();
@@ -158,22 +169,20 @@ describe("processOutboxEvents", () => {
     expect(processed).toBe(0);
     expect(dispatch).not.toHaveBeenCalled();
 
-    const rows = await container.db.select().from(schema.outboxEvents);
+    const rows = await readOutboxRows(db);
     expect(rows[0]?.processedAt).toBeNull();
   });
 
   it("emits a structured error log via the injected Logger on decode failure", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const logger = new FakeLogger();
     const containerWithLogger = { ...container, logger };
-
-    await container.db.insert(schema.outboxEvents).values({
-      id: "01950000-0000-7000-8000-000000000099",
-      eventType: "mystery.happened",
-      aggregateId: "01950000-0000-7000-8000-000000000099",
+    const id = "01950000-0000-7000-8000-000000000099";
+    await insertRow(db, {
+      id,
+      type: "mystery.happened",
+      aggregateId: id,
       payload: {},
-      occurredAt: new Date(),
-      createdAt: new Date(),
     });
 
     const dispatch = makeAllSucceed();
@@ -188,15 +197,13 @@ describe("processOutboxEvents", () => {
     const errors = logger.byLevel("error");
     expect(errors).toHaveLength(1);
     expect(errors[0]?.message).toMatch(/decode failed/);
-    expect(errors[0]?.meta?.eventId).toBe(
-      "01950000-0000-7000-8000-000000000099",
-    );
+    expect(errors[0]?.meta?.eventId).toBe(id);
     expect(errors[0]?.meta?.eventType).toBe("mystery.happened");
     expect(errors[0]?.meta?.cause).toBeDefined();
   });
 
   it("skips malformed payloads rather than aborting the batch", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const badId = "01950000-0000-7000-8000-000000000002";
     const goodId = nextTodoId();
@@ -205,13 +212,11 @@ describe("processOutboxEvents", () => {
     // layer (UUIDv7 enforcement is on the adapter side). A malformed
     // payload here violates a still-load-bearing invariant: the title
     // must be non-empty.
-    await container.db.insert(schema.outboxEvents).values({
+    await insertRow(db, {
       id: badId,
-      eventType: "todo.created",
+      type: "todo.created",
       aggregateId: badId,
       payload: { todoId: badId, title: "" },
-      occurredAt: new Date(0),
-      createdAt: new Date(0),
     });
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([TodoEvents.created(goodId, goodTitle, T0)]);
@@ -224,24 +229,16 @@ describe("processOutboxEvents", () => {
 
     expect(processed).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    const calls = (
-      dispatch as unknown as {
-        mock: { calls: ReadonlyArray<readonly unknown[]> };
-      }
-    ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(1);
+    expect(dispatchedEvents(dispatch)).toHaveLength(1);
 
-    const rows = await container.db
-      .select()
-      .from(schema.outboxEvents)
-      .orderBy(asc(schema.outboxEvents.createdAt));
+    const rows = await readOutboxRows(db);
     expect(rows[0]?.id).toBe(badId);
     expect(rows[0]?.processedAt).toBeNull();
     expect(rows[1]?.processedAt).not.toBeNull();
   });
 
   it("tolerates dispatcher failure on one row without dropping the rest of the batch", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const idA = nextTodoId();
     const idB = nextTodoId();
@@ -272,15 +269,13 @@ describe("processOutboxEvents", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(processed).toBe(1);
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const processedRows = rows.filter((r) => r.processedAt !== null);
-    const pendingRows = rows.filter((r) => r.processedAt === null);
-    expect(processedRows).toHaveLength(1);
-    expect(pendingRows).toHaveLength(1);
+    const rows = await readOutboxRows(db);
+    expect(rows.filter((r) => r.processedAt !== null)).toHaveLength(1);
+    expect(rows.filter((r) => r.processedAt === null)).toHaveLength(1);
   });
 
   it("leaves rows unprocessed when every dispatch fails", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const id = nextTodoId();
     const title = TodoTitle.create("all-fail");
@@ -295,12 +290,12 @@ describe("processOutboxEvents", () => {
 
     expect(processed).toBe(0);
 
-    const rows = await container.db.select().from(schema.outboxEvents);
+    const rows = await readOutboxRows(db);
     expect(rows[0]?.processedAt).toBeNull();
   });
 
   it("accepts a caller-supplied decoder registry", async () => {
-    const container = getContainer();
+    const { container } = get();
 
     const id = nextTodoId();
     const title = TodoTitle.create("custom-registry");
@@ -319,7 +314,7 @@ describe("processOutboxEvents", () => {
   });
 
   it("schedules a backed-off retry after a dispatch failure", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const id = nextTodoId();
     const title = TodoTitle.create("retry-backoff");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
@@ -333,18 +328,17 @@ describe("processOutboxEvents", () => {
     });
     errorSpy.mockRestore();
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const row = rows[0];
+    const [row] = await readOutboxRows(db);
     if (!row) return;
     expect(row.attempts).toBe(1);
     expect(row.processedAt).toBeNull();
     expect(row.failedAt).toBeNull();
     expect(row.lastError).toMatch(/transient downstream blip/);
-    expect(row.nextAttemptAt).toBeInstanceOf(Date);
+    expect(row.nextAttemptAt).not.toBeNull();
   });
 
-  it("caps a runaway error message before persisting it to last_error", async () => {
-    const container = getContainer();
+  it("caps a runaway error message before persisting it to lastError", async () => {
+    const { container, db } = get();
     const id = nextTodoId();
     const title = TodoTitle.create("oversize-error");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
@@ -359,8 +353,7 @@ describe("processOutboxEvents", () => {
     });
     errorSpy.mockRestore();
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const row = rows[0];
+    const [row] = await readOutboxRows(db);
     if (!row) return;
     expect(row.lastError).not.toBeNull();
     expect(row.lastError?.length ?? 0).toBeLessThanOrEqual(4096);
@@ -368,7 +361,7 @@ describe("processOutboxEvents", () => {
   });
 
   it("excludes rows whose nextAttemptAt is still in the future from claimPending", async () => {
-    const container = getContainer();
+    const { container } = get();
     const id = nextTodoId();
     const title = TodoTitle.create("not-yet");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
@@ -394,7 +387,7 @@ describe("processOutboxEvents", () => {
   });
 
   it("quarantines a row once it crosses the maxAttempts threshold", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const logger = new FakeLogger();
     const containerWithLogger = { ...container, logger };
     const id = nextTodoId();
@@ -405,7 +398,9 @@ describe("processOutboxEvents", () => {
 
     // Pre-bump the row to one attempt below the cap so a single failing
     // tick is enough to trip the quarantine branch.
-    await container.db.update(schema.outboxEvents).set({ attempts: 1 });
+    const [seeded] = await readOutboxRows(db);
+    if (!seeded) throw new Error("seed");
+    await db.put("outbox", { ...seeded, attempts: 1 });
 
     const dispatch = makeAllFail(new Error("still angry"));
     await processOutboxEvents(containerWithLogger, dispatch, {
@@ -413,11 +408,10 @@ describe("processOutboxEvents", () => {
       backoffMs: () => 60_000,
     });
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const row = rows[0];
+    const [row] = await readOutboxRows(db);
     if (!row) return;
     expect(row.attempts).toBe(2);
-    expect(row.failedAt).toBeInstanceOf(Date);
+    expect(row.failedAt).not.toBeNull();
     expect(row.nextAttemptAt).toBeNull();
     expect(row.processedAt).toBeNull();
 
@@ -435,15 +429,13 @@ describe("processOutboxEvents", () => {
   });
 
   it("quarantines a poison decoder row after the configured attempts", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const poisonId = "01950000-0000-7000-8000-000000000abc";
-    await container.db.insert(schema.outboxEvents).values({
+    await insertRow(db, {
       id: poisonId,
-      eventType: "mystery.happened",
+      type: "mystery.happened",
       aggregateId: poisonId,
       payload: {},
-      occurredAt: new Date(0),
-      createdAt: new Date(0),
     });
 
     const dispatch = makeAllSucceed();
@@ -460,16 +452,15 @@ describe("processOutboxEvents", () => {
     });
     errorSpy.mockRestore();
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const row = rows[0];
+    const [row] = await readOutboxRows(db);
     if (!row) return;
     expect(row.attempts).toBe(2);
-    expect(row.failedAt).toBeInstanceOf(Date);
+    expect(row.failedAt).not.toBeNull();
     expect(row.lastError).toMatch(/No decoder registered/);
   });
 
   it("hands the whole decoded batch to the dispatcher in a single call", async () => {
-    const container = getContainer();
+    const { container } = get();
     const title = TodoTitle.create("batched-call");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents(
@@ -484,16 +475,11 @@ describe("processOutboxEvents", () => {
 
     expect(processed).toBe(10);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    const calls = (
-      dispatch as unknown as {
-        mock: { calls: ReadonlyArray<readonly unknown[]> };
-      }
-    ).mock.calls;
-    expect((calls[0]?.[0] as readonly unknown[] | undefined)?.length).toBe(10);
+    expect(dispatchedEvents(dispatch)).toHaveLength(10);
   });
 
   it("treats a thrown dispatcher as a batch-wide failure", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const title = TodoTitle.create("all-or-nothing");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([
@@ -512,7 +498,7 @@ describe("processOutboxEvents", () => {
     errorSpy.mockRestore();
 
     expect(processed).toBe(0);
-    const rows = await container.db.select().from(schema.outboxEvents);
+    const rows = await readOutboxRows(db);
     expect(rows.every((r) => r.processedAt === null)).toBe(true);
     expect(rows.every((r) => r.attempts === 1)).toBe(true);
     expect(rows.every((r) => r.lastError?.includes("sendBatch refused"))).toBe(
@@ -521,7 +507,7 @@ describe("processOutboxEvents", () => {
   });
 
   it("treats events missing from the dispatcher's outcomes as failures", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const title = TodoTitle.create("partial-outcome");
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([
@@ -544,10 +530,7 @@ describe("processOutboxEvents", () => {
     errorSpy.mockRestore();
 
     expect(processed).toBe(1);
-    const rows = await container.db
-      .select()
-      .from(schema.outboxEvents)
-      .orderBy(asc(schema.outboxEvents.createdAt));
+    const rows = await readOutboxRows(db);
     expect(rows[0]?.processedAt).not.toBeNull();
     expect(rows[1]?.processedAt).toBeNull();
     expect(rows[1]?.attempts).toBe(1);
@@ -556,7 +539,7 @@ describe("processOutboxEvents", () => {
 });
 
 describe("processOutboxEvents: unreachable / permanent outcomes", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
   const makeAllUnreachable = (): EventDispatcher =>
     vi.fn(async (events: readonly DomainEvent[]) =>
@@ -564,7 +547,7 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
     );
 
   it("releases the claim on unreachable without spending the retry budget", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const logger = new FakeLogger();
     const containerWithLogger = { ...container, logger };
     const id = nextTodoId();
@@ -578,8 +561,7 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
     expect(first.processed).toBe(0);
     expect(offline).toHaveBeenCalledTimes(1);
 
-    const rows = await container.db.select().from(schema.outboxEvents);
-    const row = rows[0];
+    const [row] = await readOutboxRows(db);
     if (!row) return;
     expect(row.attempts).toBe(0);
     expect(row.nextAttemptAt).toBeNull();
@@ -596,7 +578,7 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
   });
 
   it("quarantines the aggregate on permanent regardless of attempts and reports it to onFinalized", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const logger = new FakeLogger();
     const containerWithLogger = { ...container, logger };
     const id = nextTodoId();
@@ -605,7 +587,7 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
       collectEvents([
         TodoEvents.created(id, title, T0),
-        TodoEvents.toggled(id, true, T0),
+        TodoEvents.statusChanged(id, "completed", T0),
         TodoEvents.created(other, title, T0),
       ]);
     });
@@ -633,23 +615,19 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
     );
 
     expect(processed).toBe(1);
-    const rows = await container.db
-      .select()
-      .from(schema.outboxEvents)
-      .orderBy(asc(schema.outboxEvents.createdAt), asc(schema.outboxEvents.id));
-    const [created, toggled, otherCreated] = rows;
-    expect(created?.failedAt).toBeInstanceOf(Date);
+    const [created, statusChanged, otherCreated] = await readOutboxRows(db);
+    expect(created?.failedAt).not.toBeNull();
     expect(created?.attempts).toBe(1);
     expect(created?.lastError).toMatch(/title too long/);
     // Cascaded: never failed itself, held back with its aggregate.
-    expect(toggled?.failedAt).toBeInstanceOf(Date);
-    expect(toggled?.attempts).toBe(0);
-    expect(otherCreated?.processedAt).toBeInstanceOf(Date);
+    expect(statusChanged?.failedAt).not.toBeNull();
+    expect(statusChanged?.attempts).toBe(0);
+    expect(otherCreated?.processedAt).not.toBeNull();
 
     expect(onFinalized).toHaveBeenCalledTimes(1);
     const batch = onFinalized.mock.calls[0]?.[0];
     expect(batch?.processed).toEqual([otherCreated?.id]);
-    expect(batch?.released).toEqual([toggled?.id]);
+    expect(batch?.released).toEqual([statusChanged?.id]);
     expect(batch?.failed).toEqual([]);
     expect(batch?.permanent).toEqual([
       { id: created?.id, type: "todo.created", aggregateId: id, detail },
@@ -662,7 +640,7 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
   });
 
   it("logs and survives a throwing onFinalized hook", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const logger = new FakeLogger();
     const containerWithLogger = { ...container, logger };
     await container.unitOfWorkProvider.run(async ({ collectEvents }) => {
@@ -682,8 +660,8 @@ describe("processOutboxEvents: unreachable / permanent outcomes", () => {
     );
 
     expect(processed).toBe(1);
-    const rows = await container.db.select().from(schema.outboxEvents);
-    expect(rows[0]?.processedAt).toBeInstanceOf(Date);
+    const [row] = await readOutboxRows(db);
+    expect(row?.processedAt).not.toBeNull();
     expect(
       logger.byLevel("error").some((e) => /onFinalized/.test(e.message)),
     ).toBe(true);

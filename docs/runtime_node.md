@@ -80,7 +80,6 @@ Tables (`packages/core/src/adapters/libsql/schema.ts`):
 | `todos` | one row per aggregate, with `deleted_at` (tombstone) and `sync_seq` (the write counter the protocol is defined on) |
 | `processed_events` | applied event ids, for at-least-once deduplication |
 | `sync_state` | `seq` (last assigned `sync_seq`) and `pruned_seq` (highest pruned tombstone's seq) |
-| `outbox_events`, `_occ_guard` | unused by the sync server; they belong to the usecase path the schema also supports |
 
 ### Backup
 

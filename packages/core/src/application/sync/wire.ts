@@ -1,4 +1,5 @@
 import type { DomainEvent } from "@repo/core/domain/common/event";
+import { TODO_STATUSES } from "@repo/core/domain/todo/valueObject";
 import { z } from "zod";
 import type { SyncChange, TodoSnapshot } from "./change";
 
@@ -28,7 +29,7 @@ export const todoSnapshotSchema = z
   .object({
     id,
     title: z.string(),
-    status: z.enum(["active", "completed"]),
+    status: z.enum(TODO_STATUSES),
     createdAt: timestamp,
     updatedAt: timestamp,
   })

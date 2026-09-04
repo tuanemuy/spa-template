@@ -70,7 +70,7 @@ describe("bootstrap (IndexedDB)", () => {
 
     expect(outcome).toEqual({ kind: "done", cursor: 9 });
     expect(gateway.pulls).toEqual([0, 2]);
-    const rows = await container.todoRepository.findAll();
+    const rows = await container.todoReader.findAll();
     expect(rows.map((row) => row.title)).toEqual(["four", "two", "one"]);
     expect(await container.syncMetaRepository.getCursor()).toBe(9);
   });
@@ -123,7 +123,7 @@ describe("bootstrap (IndexedDB)", () => {
     const outcome = await bootstrap(container, gateway);
 
     expect(outcome.kind).toBe("unreachable");
-    const rows = await container.todoRepository.findAll();
+    const rows = await container.todoReader.findAll();
     expect(rows.map((row) => row.title)).toEqual(["keep"]);
     expect(await container.syncMetaRepository.getCursor()).toBeNull();
   });

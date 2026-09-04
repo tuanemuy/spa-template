@@ -1,26 +1,25 @@
 import { createSyncServerContainer } from "@repo/core/application/di/syncServer";
 import type { SyncStore } from "@repo/core/application/ports/syncStore";
 import { EventId } from "@repo/core/domain/common/event";
-import { TodoState } from "@repo/core/domain/todo/applyEvent";
-import { Todo } from "@repo/core/domain/todo/entity";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+import { Todo, TodoState } from "@repo/core/domain/todo/entity";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   FakeIdGenerator,
   FakeLogger,
 } from "../../../application/__tests__/fakes";
-import { createTestContainer, type TestContainer } from "./helpers";
+import { createTestDatabase, type TestDatabase } from "./helpers";
 
 const ids = new FakeIdGenerator();
 const T0 = new Date("2026-01-01T00:00:00.000Z");
 const at = (ms: number) => new Date(T0.getTime() + ms);
 
 describe("LibsqlSyncStore", () => {
-  let libsql: TestContainer;
+  let libsql: TestDatabase;
   let store: SyncStore;
 
   beforeEach(async () => {
-    libsql = await createTestContainer();
+    libsql = await createTestDatabase();
     store = createSyncServerContainer({
       db: libsql.db,
       logger: new FakeLogger(),
@@ -33,7 +32,10 @@ describe("LibsqlSyncStore", () => {
   }
 
   function live(title: string): Todo {
-    return Todo.create({ id: ids.next(), title }, T0).entity;
+    return Todo.create(
+      { id: TodoId.create(ids.next()), title: TodoTitle.create(title) },
+      T0,
+    ).entity;
   }
 
   it("assigns strictly increasing seqs and serves the head cursor", async () => {

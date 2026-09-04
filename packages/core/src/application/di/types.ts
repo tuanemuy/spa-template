@@ -1,6 +1,5 @@
 import type { UnitOfWorkProvider } from "../execution/unitOfWork";
 import type { Clock } from "../ports/clock";
-import type { IdempotencyStore } from "../ports/idempotencyStore";
 import type { IdGenerator } from "../ports/idGenerator";
 import type { Logger } from "../ports/logger";
 import type { OutboxRepository } from "../ports/outboxRepository";
@@ -45,15 +44,6 @@ export type RelayContainer = SharedDeps &
   }>;
 
 /**
- * Consumer-side container: the relay deps plus the idempotency store the
- * consumer uses to deduplicate at-least-once deliveries.
- */
-export type WorkerContainer = RelayContainer &
-  Readonly<{
-    idempotencyStore: IdempotencyStore;
-  }>;
-
-/**
  * Downstream-sync container: what `applyRemoteChange`, `bootstrap` and
  * the downlink need to take the server's changes on board. The replica
  * unit of work is the transactional path; `syncMetaRepository` is the
@@ -71,7 +61,7 @@ export type ReplicaContainer = SharedDeps &
  * relay drains the same outbox and applies what the server sends back —
  * so it is the request, relay and replica container at once.
  *
- * `todoRepository` is the read-only handle the presentation read model
+ * `todoReader` is the read-only handle the presentation read model
  * hydrates and re-reads from (each call opens its own read transaction).
  * Writes never go through it; they stay inside `unitOfWorkProvider.run`.
  */
@@ -79,7 +69,7 @@ export type BrowserContainer = RequestContainer &
   RelayContainer &
   ReplicaContainer &
   Readonly<{
-    todoRepository: TodoReader;
+    todoReader: TodoReader;
   }>;
 
 /**

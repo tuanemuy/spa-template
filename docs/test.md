@@ -21,9 +21,9 @@ Both suites run from the repo root and span `packages/core`, `apps/web` and `app
 `pnpm db:generate && vitest run --config vitest.config.integration.ts`. The `db:generate` step is not optional: the libSQL harness refuses to start if `packages/core/src/adapters/libsql/migrations/meta/_journal.json` is missing.
 
 - **Targets** (the config's `include` is the authoritative list):
-  - `adapters/libsql/**` — repositories, the unit of work, the OCC guard, the sync store.
-  - `adapters/indexeddb/**` — the todo / outbox repositories and the unit of work, against `fake-indexeddb`.
-  - `application/**` — usecases over a real database, the relay worker, and the whole sync pipeline (`applyPushedEvent`, `applyRemoteChange`, `bootstrap`, `downlink`).
+  - `adapters/libsql/**` — the sync store.
+  - `adapters/indexeddb/**` — the todo / outbox repositories and both units of work, against `fake-indexeddb`.
+  - `application/**` — usecases and the relay worker over the IndexedDB adapter, the server-side apply over libSQL, and the rest of the sync pipeline (`applyRemoteChange`, `bootstrap`, `downlink`).
   - `apps/sync-server/**` — the Hono app through `app.request`, plus one suite over real sockets.
   - `apps/web/**` — the browser runtime talking to an in-process sync server.
 - **Dependencies**: real storage on both sides. libSQL tests each provision a temp file (not `:memory:` — the driver reopens its connection per transaction, and a fresh in-memory connection cannot see the previous one's schema) and delete it plus its `-wal` / `-shm` sidecars on teardown. IndexedDB tests open a uniquely named workspace database and delete it afterwards.
@@ -34,13 +34,13 @@ Both suites run from the repo root and span `packages/core`, `apps/web` and `app
 ### Property-based (fast-check)
 
 - **Targets**: value-object invariants and entity state transitions.
-- **Aim**: properties such as "a trimmed length of 1–140 is always accepted", "`complete` → `reopen` returns to the original active state", and "renaming to the same value does not bump `version`", over hundreds of samples.
+- **Aim**: properties such as "a trimmed length of 1–140 is always accepted", "`setStatus` to completed and back returns to the original state", and "renaming to the same value does not bump `version`", over hundreds of samples.
 - **When to use**: boundary values, state transitions, idempotence. Prefer combinations of `fc.string()` / `fc.integer()` with `filter` over a custom arbitrary.
 - **Naming**: `**/__tests__/<target>.property.test.ts`.
 
 ## Port contract suites
 
-A port whose semantics are shared by several adapters gets one suite that every adapter runs. `packages/core/src/application/ports/__tests__/outboxRepository.contract.ts` exports `describeOutboxRepositoryContract(name, makeContainer)` and is executed from both `adapters/indexeddb/__tests__/outboxRepository.integration.test.ts` and `adapters/libsql/__tests__/outboxRepository.integration.test.ts`.
+A port whose semantics are a contract rather than an implementation detail gets one suite that every adapter runs. `packages/core/src/application/ports/__tests__/outboxRepository.contract.ts` exports `describeOutboxRepositoryContract(name, makeContainer)`; today the IndexedDB adapter is its only implementation and runs it from `adapters/indexeddb/__tests__/outboxRepository.integration.test.ts`.
 
 What it pins is exactly the part of the outbox that is a contract rather than an implementation detail: an aggregate whose head row is backing off is held back, an aggregate is never split across batches, `limit` is interpreted per aggregate, a quarantine cascades to the aggregate's later rows, `requeueQuarantined` re-dispatches in insertion order with a fresh budget, and a released (`unreachable`) row keeps its attempts and is claimable right away.
 
@@ -61,9 +61,8 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 
 | harness | gives you |
 | --- | --- |
-| `adapters/libsql/__tests__/helpers.ts` → `createTestContainer()` | a migrated temp-file libSQL database plus the UoW / outbox / idempotency implementations, and `close()` that deletes the files |
-| `adapters/indexeddb/__tests__/helpers.ts` → `createTestContainer()` / `setupTestContainer()` | a `BrowserContainer` over a uniquely named `fake-indexeddb` database, plus `readTodoRows` / `readOutboxRows` for raw-row assertions |
-| `application/__tests__/helpers.ts` → `setupTestContainer()` | request- and worker-scoped deps over the libSQL harness, per test. Deliberately fatter than any production container |
+| `adapters/libsql/__tests__/helpers.ts` → `createTestDatabase()` | a migrated temp-file libSQL database and `close()` that deletes the files; the sync-store and `applyPushedEvent` suites wire a `SyncServerContainer` over it |
+| `adapters/indexeddb/__tests__/helpers.ts` → `createTestContainer()` / `setupTestContainer()` | a `BrowserContainer` over a uniquely named `fake-indexeddb` database, plus `readTodoRows` / `readOutboxRows` for raw-row assertions. The usecase and relay-worker suites under `application/` use this one too |
 | `apps/sync-server/src/testing/testServer.ts` → `createTestSyncServer()` | a real sync app over a temp libSQL file, WebSocket route stubbed to 404 (tests that need a socket start `serve` themselves) |
 | `apps/web/app/store/runtime.ts` → `bootstrapRuntime(options)` | a whole browser runtime with the gateway, lock, channel and visibility injected — the entry point for two-tab and round-trip tests |
 
@@ -72,8 +71,8 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 | area | file | pins |
 | --- | --- | --- |
 | conflict semantics | `domain/todo/__tests__/applyEvent.test.ts` | set semantics, `noop` / `missing`, tombstone absorption, different fields commute |
-| outbox contract | `application/ports/__tests__/outboxRepository.contract.ts` | see above; run from both adapters |
-| unit of work | `adapters/*/__tests__/unitOfWork.integration.test.ts` | a throw aborts, leaving nothing in `todos` or `outbox`; outbox `seq` is insertion order |
+| outbox contract | `application/ports/__tests__/outboxRepository.contract.ts` | see above |
+| unit of work | `adapters/indexeddb/__tests__/unitOfWork.integration.test.ts` | a throw aborts, leaving nothing in `todos` or `outbox`; outbox `seq` is insertion order |
 | relay | `application/workers/__tests__/eventRelayWorker.integration.test.ts` | claim / finalize, the four `EventDispatchOutcome`s, `onFinalized` |
 | server apply | `application/sync/__tests__/applyPushedEvent*.test.ts` | commutativity, LWW, delete precedence, same-batch ordering, `ConflictError` → `retryable` |
 | replica apply | `application/sync/__tests__/applyRemoteChange.integration.test.ts` | `seq < syncSeq` ignored, an echo leaves pending intact, a rollback does not advance the cursor |
@@ -87,7 +86,7 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 ## Timeout / flakiness
 
 - The configs use Vitest's default timeouts. If an integration test needs a longer ceiling, set it in the integration config rather than slowing the unit suite.
-- A test with no retries that times out often has a `SQLITE_BUSY` underneath. Check whether it reproduces on the integration side before reaching for fake timers.
+- A libSQL test that times out often has a `SQLITE_BUSY` underneath. Check whether it reproduces on the integration side before reaching for fake timers.
 - Tests over the relay runner or the downlink wait on state, not on time: use the `waitFor` helper in `apps/web/app/sync/__tests__/fakes.ts` and pass a short `pollIntervalMs` rather than sleeping.
 - jsdom does not implement everything a component reaches for. `CommandPalette.test.tsx` stubs `ResizeObserver` and `Element.prototype.scrollIntoView` for cmdk; copy that setup when adding a suite that renders the palette.
 
@@ -106,6 +105,6 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 Coverage numbers are not enforced. Rules of thumb:
 
 - **Domain**: aim for ~100%. The logic is local, easy to cover, and a gap is a broken invariant.
-- **Application + adapters (integration)**: one representative path per route — OCC success / failure, the outbox written in the same transaction, per-row isolation of a decode failure, a concurrent delete. Prefer "it ran against real storage" over exhaustive coverage with fakes.
+- **Application + adapters (integration)**: one representative path per route — OCC success / failure, the outbox written in the same transaction, per-row isolation of a decode failure, a concurrent delete. Prefer "it ran against real storage" over exhaustive coverage with fakes. The relay worker's pure steps (`reconcile`, `planFinalize`) are exported so a new outcome can be pinned without a database.
 - **Sync**: cover convergence properties, not endpoints. Commutativity, LWW, delete precedence, idempotent echoes and catch-up gaps are the things that break silently.
 - **Frontend**: cover what the DOM cannot show you — subscription granularity (a toggle re-renders one row), the read model's reconciliation, keyboard matching. Visual details are not worth a test.

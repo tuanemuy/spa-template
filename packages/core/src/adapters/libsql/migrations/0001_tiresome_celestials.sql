@@ -1,1 +1,0 @@
-DROP INDEX `idx_todos_created_id`;

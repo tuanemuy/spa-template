@@ -3,7 +3,6 @@ import {
   SystemError,
   SystemErrorCode,
 } from "@repo/core/application/errors";
-import type { Clock } from "@repo/core/application/ports/clock";
 import type { IdGenerator } from "@repo/core/application/ports/idGenerator";
 import type { TodoReader } from "@repo/core/application/ports/todoReader";
 import type {
@@ -11,8 +10,11 @@ import type {
   Versioned,
 } from "@repo/core/domain/common/transactionalRepository";
 import { isRehydrationError } from "@repo/core/domain/error";
-import { TodoState } from "@repo/core/domain/todo/applyEvent";
-import { Todo } from "@repo/core/domain/todo/entity";
+import {
+  Todo,
+  TodoState,
+  type TodoTombstone,
+} from "@repo/core/domain/todo/entity";
 import type { TodoRepository } from "@repo/core/domain/todo/ports/todoRepository";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import type { IDBPObjectStore } from "idb";
@@ -136,15 +138,14 @@ function liveTodos(rows: readonly unknown[], idGenerator: IdGenerator): Todo[] {
  * transactions on overlapping stores, so the read-compare-write is atomic
  * with respect to other tabs as well.
  *
- * Deletion writes a tombstone in place of the row (see
- * `domain/todo/applyEvent.ts`); reads treat a tombstone as absent. The
- * row's `syncSeq` survives every write here — it belongs to the sync
- * layer, which is the only thing that moves it.
+ * Deletion writes the tombstone the domain produced in place of the row;
+ * reads treat a tombstone as absent. The row's `syncSeq` survives every
+ * write here — it belongs to the sync layer, which is the only thing
+ * that moves it.
  */
 export class IndexedDbTodoRepository implements TodoRepository {
   constructor(
     private readonly store: TodoWriteStore,
-    private readonly clock: Clock,
     private readonly idGenerator: IdGenerator,
   ) {}
 
@@ -184,15 +185,17 @@ export class IndexedDbTodoRepository implements TodoRepository {
     });
   }
 
-  delete(id: TodoId, expectedVersion: ExpectedVersion<Todo>): Promise<void> {
+  delete(
+    tombstone: TodoTombstone,
+    expectedVersion: ExpectedVersion<Todo>,
+  ): Promise<void> {
     return mapIdbError("Failed to delete todo", async () => {
-      const current = await this.assertVersion(id, expectedVersion, "deleting");
-      await this.store.put(
-        todoStateToRow(
-          TodoState.tombstone(id, this.clock.now()),
-          current.syncSeq,
-        ),
+      const current = await this.assertVersion(
+        tombstone.id,
+        expectedVersion,
+        "deleting",
       );
+      await this.store.put(todoStateToRow(tombstone, current.syncSeq));
     });
   }
 

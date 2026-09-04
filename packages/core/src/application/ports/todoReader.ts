@@ -1,5 +1,4 @@
-import type { TodoState } from "@repo/core/domain/todo/applyEvent";
-import type { Todo } from "@repo/core/domain/todo/entity";
+import type { Todo, TodoState } from "@repo/core/domain/todo/entity";
 import type { TodoId } from "@repo/core/domain/todo/valueObject";
 
 /**

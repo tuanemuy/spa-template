@@ -159,7 +159,7 @@ describe("createDownlink (IndexedDB)", () => {
     expect(onResync).toHaveBeenCalledTimes(1);
     expect(await container.syncMetaRepository.getCursor()).toBe(8);
     expect(
-      (await container.todoRepository.findAll()).map((row) => row.title),
+      (await container.todoReader.findAll()).map((row) => row.title),
     ).toEqual(expect.arrayContaining(["fresh", "pending"]));
     expect(await readOutboxRows(db)).toHaveLength(1);
   });

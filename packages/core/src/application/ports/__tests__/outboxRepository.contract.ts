@@ -33,7 +33,7 @@ function draftOf(
     case "created":
       return TodoEvents.created(id, title, T0);
     case "toggled":
-      return TodoEvents.toggled(id, true, T0);
+      return TodoEvents.statusChanged(id, "completed", T0);
     case "renamed":
       return TodoEvents.renamed(id, TodoTitle.create("t2"), T0);
   }
@@ -81,7 +81,7 @@ export function describeOutboxRepositoryContract(
       const claimed = await outboxRepository.claimPending(claimArgs(at(0)));
       expect(claimed.map((e) => [e.type, e.aggregateId])).toEqual([
         ["todo.created", a],
-        ["todo.toggled", a],
+        ["todo.statusChanged", a],
         ["todo.created", b],
       ]);
       const [aCreated, aToggled] = eventIds(claimed, a, claimed);
@@ -165,7 +165,7 @@ export function describeOutboxRepositoryContract(
       expect(group?.entries.map((e) => e.id)).toEqual(aIds);
       expect(group?.entries.map((e) => e.type)).toEqual([
         "todo.created",
-        "todo.toggled",
+        "todo.statusChanged",
         "todo.renamed",
       ]);
       expect(group?.entries[0]?.attempts).toBe(1);

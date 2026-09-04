@@ -1,12 +1,16 @@
-import {
-  type DomainEvent,
-  type EventDecoder,
-  EventId,
-} from "@repo/core/domain/common/event";
-import type { TodoEvent } from "@repo/core/domain/todo/events";
+import { type DomainEvent, EventId } from "@repo/core/domain/common/event";
 import type { RelayContainer } from "../di/types";
-import type { OutboxEntry, OutboxFailure } from "../ports/outboxRepository";
-import { todoEventDecoders } from "../todo/eventDecoders";
+import {
+  decodeOutboxEntry,
+  defaultEventDecoderRegistry,
+  type EventDecoderRegistry,
+} from "../events/registry";
+import type { Logger } from "../ports/logger";
+import type {
+  FinalizeOutboxArgs,
+  OutboxEntry,
+  OutboxFailure,
+} from "../ports/outboxRepository";
 
 /**
  * Per-event result of one dispatch attempt.
@@ -67,25 +71,6 @@ export type FinalizedBatch<TDetail> = Readonly<{
   released: readonly EventId[];
   permanent: readonly PermanentFailure<TDetail>[];
 }>;
-
-/** Every event type the template knows how to decode. */
-export type AllDomainEvents = TodoEvent;
-
-export type DefaultEventDecoderRegistry = {
-  readonly [K in AllDomainEvents["type"]]: EventDecoder<
-    Extract<AllDomainEvents, { type: K }>
-  >;
-};
-
-// Caller-supplied registries are scoped to the closed `AllDomainEvents` set
-// so an unknown key (e.g. a typo or a stale event name) cannot slip past the
-// type fence. Add a new event type to `AllDomainEvents` before registering
-// its decoder.
-export type EventDecoderRegistry = Partial<DefaultEventDecoderRegistry>;
-
-export const defaultEventDecoderRegistry = {
-  ...todoEventDecoders,
-} satisfies DefaultEventDecoderRegistry;
 
 export type ProcessOutboxEventsOptions<TDetail = unknown> = {
   batchSize?: number;
@@ -148,34 +133,6 @@ const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1h ceiling
 const defaultBackoffMs = (attempts: number): number =>
   Math.min(2 ** Math.max(attempts - 1, 0) * 30_000, MAX_BACKOFF_MS);
 
-/**
- * Decodes an at-rest outbox row into a typed domain event. Throws on an
- * unknown type or a payload the decoder rejects; callers decide whether
- * that is a per-row failure (the relay) or a row to skip (a rebase).
- */
-export function decodeOutboxEntry(
-  entry: OutboxEntry,
-  registry: EventDecoderRegistry = defaultEventDecoderRegistry,
-): AllDomainEvents {
-  // `entry.type` is `string` from the at-rest row; the typed registry is
-  // keyed on `AllDomainEvents["type"]`. Cast at this single lookup point so
-  // unknown row types fall through to the per-row failure path instead of
-  // breaking the strict caller-facing type fence.
-  const decoder = (
-    registry as Readonly<
-      Record<string, EventDecoder<AllDomainEvents> | undefined>
-    >
-  )[entry.type];
-  if (!decoder) {
-    throw new Error(`No decoder registered for event type "${entry.type}"`);
-  }
-  return decoder(entry.payload, {
-    id: EventId.create(entry.id),
-    occurredAt: entry.occurredAt,
-    aggregateId: entry.aggregateId,
-  });
-}
-
 // Cap the persisted `lastError` payload. Diagnostic-only column; the
 // head is by far the most useful part, and an unbounded driver-thrown
 // message (e.g. a SQL statement echoed back verbatim) would otherwise
@@ -215,187 +172,291 @@ export async function processOutboxEvents<TDetail = unknown>(
   return { processed: total };
 }
 
+/**
+ * One tick, in four steps: claim, decode, dispatch, finalize. The middle
+ * two are folded into a list of per-row dispositions by pure functions
+ * (`reconcile`, `planFinalize`), so the only I/O is the claim at the
+ * start, the dispatch in the middle and the finalize at the end.
+ */
 async function processOutboxBatch<TDetail>(
   container: RelayContainer,
   dispatch: EventDispatcher<TDetail>,
   options: ProcessOutboxEventsOptions<TDetail>,
 ): Promise<{ processed: number }> {
-  const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
-  const registry = options.decoderRegistry ?? defaultEventDecoderRegistry;
-  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const backoffMs = options.backoffMs ?? defaultBackoffMs;
-  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const { logger, clock, outboxRepository } = container;
-  const workerId = options.workerId ?? RELAY_WORKER_ID;
-
   const now = clock.now();
+
   const entries = await outboxRepository.claimPending({
-    limit: batchSize,
+    limit: options.batchSize ?? DEFAULT_BATCH_SIZE,
     now,
-    workerId,
-    leaseMs,
+    workerId: options.workerId ?? RELAY_WORKER_ID,
+    leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS,
   });
   if (entries.length === 0) return { processed: 0 };
 
-  const failures: OutboxFailure[] = [];
-  const failed: EventId[] = [];
-  const released: EventId[] = [];
-  const permanent: PermanentFailure<TDetail>[] = [];
+  const { decoded, undecodable } = decodeEntries(
+    entries,
+    options.decoderRegistry ?? defaultEventDecoderRegistry,
+  );
+  const outcomes =
+    decoded.length === 0 ? [] : await dispatchBatch(dispatch, decoded);
+  const dispositions = [...undecodable, ...reconcile(decoded, outcomes)];
 
-  const planFailure = (entry: OutboxEntry, error: unknown): OutboxFailure => {
-    const nextAttempts = entry.attempts + 1;
-    const message = describeError(error);
-    if (nextAttempts >= maxAttempts) {
-      logger.error(
-        `[outbox] quarantining event ${entry.id} (${entry.type}) after ${nextAttempts} attempts`,
-        {
-          eventId: entry.id,
-          eventType: entry.type,
-          aggregateId: entry.aggregateId,
-          attempts: nextAttempts,
-          cause: error,
-        },
-      );
-      return { id: entry.id, error: message, nextAttemptAt: null };
-    }
-    const delay = backoffMs(nextAttempts);
-    return {
-      id: entry.id,
-      error: message,
-      nextAttemptAt: new Date(now.getTime() + delay),
-    };
-  };
-
-  const recordFailure = (entry: OutboxEntry, error: unknown): void => {
-    failures.push(planFailure(entry, error));
-    failed.push(EventId.create(entry.id));
-  };
-
-  type DecodedRow = {
-    readonly id: EventId;
-    readonly entry: OutboxEntry;
-    readonly event: DomainEvent;
-  };
-
-  const decoded: DecodedRow[] = [];
-  for (const entry of entries) {
-    try {
-      const event = decodeOutboxEntry(entry, registry);
-      decoded.push({ id: event.id, entry, event });
-    } catch (error) {
-      logger.error(
-        `[outbox] decode failed for event ${entry.id} (${entry.type})`,
-        { eventId: entry.id, eventType: entry.type, cause: error },
-      );
-      recordFailure(entry, error);
-    }
-  }
-
-  const dispatchedIds: EventId[] = [];
-  if (decoded.length > 0) {
-    const events = decoded.map((row) => row.event);
-    const rowsById = new Map(decoded.map((row) => [row.id, row] as const));
-    let outcomes: readonly EventDispatchOutcome<TDetail>[];
-    try {
-      outcomes = await dispatch(events);
-    } catch (error) {
-      // Contract is "return outcomes, do not throw". A throwing dispatcher
-      // is treated as a batch-wide failure so claimed rows still get their
-      // attempts bumped and a retry scheduled.
-      outcomes = decoded.map((row) => ({
-        kind: "failure" as const,
-        id: row.id,
-        error,
-      }));
-    }
-
-    const seen = new Set<EventId>();
-    for (const outcome of outcomes) {
-      const row = rowsById.get(outcome.id);
-      if (!row) continue;
-      seen.add(outcome.id);
-      switch (outcome.kind) {
-        case "success":
-          dispatchedIds.push(outcome.id);
-          break;
-        case "unreachable":
-          released.push(outcome.id);
-          break;
-        case "failure":
-          logger.error(
-            `[outbox] dispatch failed for event ${row.event.id} (${row.event.type})`,
-            {
-              eventId: row.event.id,
-              eventType: row.event.type,
-              cause: outcome.error,
-            },
-          );
-          recordFailure(row.entry, outcome.error);
-          break;
-        case "permanent":
-          logger.error(
-            `[outbox] event ${row.event.id} (${row.event.type}) rejected permanently, quarantining aggregate ${row.entry.aggregateId}`,
-            {
-              eventId: row.event.id,
-              eventType: row.event.type,
-              aggregateId: row.entry.aggregateId,
-              cause: outcome.error,
-            },
-          );
-          failures.push({
-            id: row.entry.id,
-            error: describeError(outcome.error),
-            nextAttemptAt: null,
-          });
-          permanent.push({
-            id: row.id,
-            type: row.entry.type,
-            aggregateId: row.entry.aggregateId,
-            detail: outcome.detail,
-          });
-          break;
-      }
-    }
-
-    for (const row of decoded) {
-      if (seen.has(row.id)) continue;
-      const error = new Error(
-        `dispatcher returned no outcome for event ${row.id}`,
-      );
-      logger.error(
-        `[outbox] dispatcher returned no outcome for event ${row.event.id} (${row.event.type})`,
-        { eventId: row.event.id, eventType: row.event.type },
-      );
-      recordFailure(row.entry, error);
-    }
-
-    if (released.length > 0) {
-      logger.info(
-        `[outbox] sync endpoint unreachable, released ${released.length} claim(s)`,
-        { released: released.length },
-      );
-    }
-  }
-
-  await outboxRepository.finalize({
-    processed: dispatchedIds,
-    failures,
-    released,
+  const plan = planFinalize(dispositions, {
     now,
+    maxAttempts: options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+    backoffMs: options.backoffMs ?? defaultBackoffMs,
   });
+  report(logger, dispositions, plan.quarantined);
+
+  await outboxRepository.finalize(plan.finalize);
 
   if (options.onFinalized !== undefined) {
     try {
-      await options.onFinalized({
-        processed: dispatchedIds,
-        failed,
-        released,
-        permanent,
-      });
+      await options.onFinalized(plan.batch);
     } catch (cause) {
       logger.error("[outbox] onFinalized hook threw", { cause });
     }
   }
 
-  return { processed: dispatchedIds.length };
+  return { processed: plan.batch.processed.length };
+}
+
+type DecodedRow = Readonly<{ entry: OutboxEntry; event: DomainEvent }>;
+
+/** What one claimed row ended up as once the tick is over. */
+type Disposition<TDetail> =
+  | { readonly kind: "processed"; readonly entry: OutboxEntry }
+  | {
+      readonly kind: "failed";
+      readonly entry: OutboxEntry;
+      readonly error: unknown;
+    }
+  | { readonly kind: "released"; readonly entry: OutboxEntry }
+  | {
+      readonly kind: "permanent";
+      readonly entry: OutboxEntry;
+      readonly error: unknown;
+      readonly detail: TDetail;
+    };
+
+function decodeEntries(
+  entries: readonly OutboxEntry[],
+  registry: EventDecoderRegistry,
+): {
+  decoded: readonly DecodedRow[];
+  undecodable: readonly Disposition<never>[];
+} {
+  const decoded: DecodedRow[] = [];
+  const undecodable: Disposition<never>[] = [];
+  for (const entry of entries) {
+    try {
+      decoded.push({ entry, event: decodeOutboxEntry(entry, registry) });
+    } catch (error) {
+      undecodable.push({ kind: "failed", entry, error });
+    }
+  }
+  return { decoded, undecodable };
+}
+
+// Contract is "return outcomes, do not throw". A throwing dispatcher is
+// treated as a batch-wide failure so claimed rows still get their
+// attempts bumped and a retry scheduled.
+async function dispatchBatch<TDetail>(
+  dispatch: EventDispatcher<TDetail>,
+  decoded: readonly DecodedRow[],
+): Promise<readonly EventDispatchOutcome<TDetail>[]> {
+  try {
+    return await dispatch(decoded.map((row) => row.event));
+  } catch (error) {
+    return decoded.map((row) => ({
+      kind: "failure",
+      id: row.event.id,
+      error,
+    }));
+  }
+}
+
+/**
+ * Matches outcomes to the rows that were dispatched, by event id. Pure:
+ * an outcome for an unknown id is ignored, a row without an outcome is a
+ * failure, so every dispatched row comes back with exactly one
+ * disposition.
+ */
+export function reconcile<TDetail>(
+  decoded: readonly DecodedRow[],
+  outcomes: readonly EventDispatchOutcome<TDetail>[],
+): readonly Disposition<TDetail>[] {
+  const byId = new Map(outcomes.map((outcome) => [outcome.id, outcome]));
+  return decoded.map(({ entry, event }) =>
+    dispositionOf(entry, byId.get(event.id)),
+  );
+}
+
+function dispositionOf<TDetail>(
+  entry: OutboxEntry,
+  outcome: EventDispatchOutcome<TDetail> | undefined,
+): Disposition<TDetail> {
+  if (outcome === undefined) {
+    return {
+      kind: "failed",
+      entry,
+      error: new Error(`dispatcher returned no outcome for event ${entry.id}`),
+    };
+  }
+  switch (outcome.kind) {
+    case "success":
+      return { kind: "processed", entry };
+    case "unreachable":
+      return { kind: "released", entry };
+    case "failure":
+      return { kind: "failed", entry, error: outcome.error };
+    case "permanent":
+      return {
+        kind: "permanent",
+        entry,
+        error: outcome.error,
+        detail: outcome.detail,
+      };
+  }
+}
+
+type FinalizePolicy = Readonly<{
+  now: Date;
+  maxAttempts: number;
+  backoffMs: (attempts: number) => number;
+}>;
+
+type FinalizePlan<TDetail> = Readonly<{
+  finalize: FinalizeOutboxArgs;
+  batch: FinalizedBatch<TDetail>;
+  /** Rows whose failure crossed `maxAttempts` this tick. */
+  quarantined: readonly OutboxEntry[];
+}>;
+
+/**
+ * Turns dispositions into what `finalize` writes and what `onFinalized`
+ * is told. Pure: the retry schedule is a function of the row's `attempts`
+ * and the policy, nothing else.
+ */
+export function planFinalize<TDetail>(
+  dispositions: readonly Disposition<TDetail>[],
+  policy: FinalizePolicy,
+): FinalizePlan<TDetail> {
+  const processed: EventId[] = [];
+  const failed: EventId[] = [];
+  const released: EventId[] = [];
+  const permanent: PermanentFailure<TDetail>[] = [];
+  const failures: OutboxFailure[] = [];
+  const quarantined: OutboxEntry[] = [];
+
+  for (const disposition of dispositions) {
+    const { entry } = disposition;
+    const id = EventId.create(entry.id);
+    switch (disposition.kind) {
+      case "processed":
+        processed.push(id);
+        break;
+      case "released":
+        released.push(id);
+        break;
+      case "failed": {
+        const failure = planFailure(entry, disposition.error, policy);
+        failures.push(failure);
+        failed.push(id);
+        if (failure.nextAttemptAt === null) quarantined.push(entry);
+        break;
+      }
+      case "permanent":
+        failures.push({
+          id: entry.id,
+          error: describeError(disposition.error),
+          nextAttemptAt: null,
+        });
+        permanent.push({
+          id,
+          type: entry.type,
+          aggregateId: entry.aggregateId,
+          detail: disposition.detail,
+        });
+        break;
+    }
+  }
+
+  return {
+    finalize: { processed, failures, released, now: policy.now },
+    batch: { processed, failed, released, permanent },
+    quarantined,
+  };
+}
+
+function planFailure(
+  entry: OutboxEntry,
+  error: unknown,
+  policy: FinalizePolicy,
+): OutboxFailure {
+  const nextAttempts = entry.attempts + 1;
+  const message = describeError(error);
+  if (nextAttempts >= policy.maxAttempts) {
+    return { id: entry.id, error: message, nextAttemptAt: null };
+  }
+  return {
+    id: entry.id,
+    error: message,
+    nextAttemptAt: new Date(
+      policy.now.getTime() + policy.backoffMs(nextAttempts),
+    ),
+  };
+}
+
+function report<TDetail>(
+  logger: Logger,
+  dispositions: readonly Disposition<TDetail>[],
+  quarantined: readonly OutboxEntry[],
+): void {
+  let releasedCount = 0;
+  for (const disposition of dispositions) {
+    const { entry } = disposition;
+    const meta = {
+      eventId: entry.id,
+      eventType: entry.type,
+      aggregateId: entry.aggregateId,
+    };
+    switch (disposition.kind) {
+      case "processed":
+        break;
+      case "released":
+        releasedCount += 1;
+        break;
+      case "failed":
+        logger.error(
+          `[outbox] dispatch or decode failed for event ${entry.id} (${entry.type})`,
+          { ...meta, cause: disposition.error },
+        );
+        break;
+      case "permanent":
+        logger.error(
+          `[outbox] event ${entry.id} (${entry.type}) rejected permanently, quarantining aggregate ${entry.aggregateId}`,
+          { ...meta, cause: disposition.error },
+        );
+        break;
+    }
+  }
+  for (const entry of quarantined) {
+    logger.error(
+      `[outbox] quarantining event ${entry.id} (${entry.type}) after ${entry.attempts + 1} attempts`,
+      {
+        eventId: entry.id,
+        eventType: entry.type,
+        aggregateId: entry.aggregateId,
+        attempts: entry.attempts + 1,
+      },
+    );
+  }
+  if (releasedCount > 0) {
+    logger.info(
+      `[outbox] sync endpoint unreachable, released ${releasedCount} claim(s)`,
+      { released: releasedCount },
+    );
+  }
 }

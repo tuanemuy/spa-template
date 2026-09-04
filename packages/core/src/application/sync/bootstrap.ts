@@ -2,7 +2,7 @@ import type { ReplicaContainer } from "../di/types";
 import {
   defaultEventDecoderRegistry,
   type EventDecoderRegistry,
-} from "../workers/eventRelayWorker";
+} from "../events/registry";
 import { foldPending, rebaseAggregate } from "./applyRemoteChange";
 import type { SyncChange } from "./change";
 import type { SyncGateway } from "./gateway";

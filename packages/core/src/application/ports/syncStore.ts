@@ -1,5 +1,5 @@
 import type { EventId } from "@repo/core/domain/common/event";
-import type { TodoState } from "@repo/core/domain/todo/applyEvent";
+import type { TodoState } from "@repo/core/domain/todo/entity";
 import type { TodoId } from "@repo/core/domain/todo/valueObject";
 import type { SyncChange } from "../sync/change";
 

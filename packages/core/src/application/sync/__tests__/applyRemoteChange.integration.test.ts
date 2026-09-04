@@ -89,7 +89,7 @@ describe("applyRemoteChange (IndexedDB)", () => {
 
     expect(older).toEqual({ kind: "ignored" });
     expect(same).toEqual({ kind: "applied" });
-    const [row] = await container.todoRepository.findAll();
+    const [row] = await container.todoReader.findAll();
     expect(row?.title).toBe("server");
     expect(await container.syncMetaRepository.getCursor()).toBe(5);
   });
@@ -135,7 +135,7 @@ describe("applyRemoteChange (IndexedDB)", () => {
       { advanceCursor: true },
     );
 
-    const [row] = await container.todoRepository.findAll();
+    const [row] = await container.todoReader.findAll();
     expect(row).toMatchObject({ title: "b", status: "completed" });
   });
 
@@ -154,7 +154,7 @@ describe("applyRemoteChange (IndexedDB)", () => {
     );
 
     expect(result).toEqual({ kind: "applied" });
-    const [row] = await container.todoRepository.findAll();
+    const [row] = await container.todoReader.findAll();
     expect(row?.title).toBe("a");
     expect(await container.syncMetaRepository.getCursor()).toBe(3);
   });
@@ -168,8 +168,8 @@ describe("applyRemoteChange (IndexedDB)", () => {
       advanceCursor: true,
     });
 
-    expect(await container.todoRepository.findAll()).toEqual([]);
-    const [state] = await container.todoRepository.findStates([id as never]);
+    expect(await container.todoReader.findAll()).toEqual([]);
+    const [state] = await container.todoReader.findStates([id as never]);
     expect(state?.status).toBe("deleted");
     expect(await container.syncMetaRepository.getCursor()).toBe(2);
   });

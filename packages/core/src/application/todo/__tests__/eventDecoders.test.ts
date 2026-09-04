@@ -12,24 +12,24 @@ const eventId = (n: number): EventId =>
   EventId.create(`01950000-0000-7000-8000-${n.toString(16).padStart(12, "0")}`);
 
 describe("todoEventDecoders", () => {
-  it("decodes a valid toggled payload without coercion", () => {
+  it("decodes a valid statusChanged payload", () => {
     const id = todoId(1);
-    const draft = TodoEvents.toggled(id, false, T0);
+    const draft = TodoEvents.statusChanged(id, "active", T0);
 
-    const decoded = todoEventDecoders["todo.toggled"](draft.payload, {
+    const decoded = todoEventDecoders["todo.statusChanged"](draft.payload, {
       id: eventId(1),
       occurredAt: draft.occurredAt,
       aggregateId: draft.aggregateId,
     });
 
-    expect(decoded.payload.completed).toBe(false);
+    expect(decoded.payload.status).toBe("active");
   });
 
-  it("rejects string booleans instead of coercing them", () => {
+  it("rejects a status outside the domain's literals", () => {
     const id = todoId(2);
     expect(() =>
-      todoEventDecoders["todo.toggled"](
-        { todoId: id, completed: "false" },
+      todoEventDecoders["todo.statusChanged"](
+        { todoId: id, status: "archived" },
         {
           id: eventId(2),
           occurredAt: new Date(),

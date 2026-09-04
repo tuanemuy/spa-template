@@ -1,16 +1,12 @@
-import type { EventDraft } from "@repo/core/domain/common/event";
 import { Todo } from "@repo/core/domain/todo/entity";
-import type { TodoEvent } from "@repo/core/domain/todo/events";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+import { TodoId, type TodoStatus } from "@repo/core/domain/todo/valueObject";
 import { NotFoundError } from "../errors";
 import type { ServiceArgs } from "../types";
 import { type TodoView, toTodoView } from "./view";
 
-export type TodoStatusInput = "active" | "completed";
-
 export type ChangeTodoStatusInput = {
   id: string;
-  status: TodoStatusInput;
+  status: TodoStatus;
 };
 
 export type ChangeTodoStatusOutput = {
@@ -34,29 +30,17 @@ export async function changeTodoStatus({
         );
       }
 
-      const transition = setStatusIfNeeded(found.entity, input.status, now);
-      if (transition === null) return found.entity;
-      await todoRepository.save(transition.entity, found.expectedVersion);
-      collectEvents(transition.eventDrafts);
-      return transition.entity;
+      const { entity, eventDrafts } = Todo.setStatus(
+        found.entity,
+        input.status,
+        now,
+      );
+      if (eventDrafts.length === 0) return found.entity;
+      await todoRepository.save(entity, found.expectedVersion);
+      collectEvents(eventDrafts);
+      return entity;
     },
   );
 
   return { todo: toTodoView(next) };
-}
-
-function setStatusIfNeeded(
-  todo: Todo,
-  status: TodoStatusInput,
-  now: Date,
-): {
-  entity: Todo;
-  eventDrafts: readonly EventDraft<TodoEvent>[];
-} | null {
-  if (status === "completed") {
-    if (Todo.isCompleted(todo)) return null;
-    return Todo.complete(todo, now);
-  }
-  if (Todo.isActive(todo)) return null;
-  return Todo.reopen(todo, now);
 }

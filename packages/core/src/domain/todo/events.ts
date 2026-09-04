@@ -2,16 +2,16 @@ import type {
   DomainEventBase,
   EventDraft,
 } from "@repo/core/domain/common/event";
-import type { TodoId, TodoTitle } from "./valueObject";
+import type { TodoId, TodoStatus, TodoTitle } from "./valueObject";
 
 export type TodoCreatedEvent = DomainEventBase<
   "todo.created",
   Readonly<{ todoId: TodoId; title: TodoTitle }>
 >;
 
-export type TodoToggledEvent = DomainEventBase<
-  "todo.toggled",
-  Readonly<{ todoId: TodoId; completed: boolean }>
+export type TodoStatusChangedEvent = DomainEventBase<
+  "todo.statusChanged",
+  Readonly<{ todoId: TodoId; status: TodoStatus }>
 >;
 
 export type TodoRenamedEvent = DomainEventBase<
@@ -26,7 +26,7 @@ export type TodoDeletedEvent = DomainEventBase<
 
 export type TodoEvent =
   | TodoCreatedEvent
-  | TodoToggledEvent
+  | TodoStatusChangedEvent
   | TodoRenamedEvent
   | TodoDeletedEvent;
 
@@ -44,13 +44,13 @@ export const TodoEvents = {
     aggregateId: todoId,
   }),
 
-  toggled: (
+  statusChanged: (
     todoId: TodoId,
-    completed: boolean,
+    status: TodoStatus,
     occurredAt: Date,
-  ): EventDraft<TodoToggledEvent> => ({
-    type: "todo.toggled",
-    payload: { todoId, completed },
+  ): EventDraft<TodoStatusChangedEvent> => ({
+    type: "todo.statusChanged",
+    payload: { todoId, status },
     occurredAt,
     aggregateId: todoId,
   }),

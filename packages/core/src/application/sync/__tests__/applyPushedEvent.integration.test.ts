@@ -1,6 +1,6 @@
 import {
-  createTestContainer as createLibsqlTestContainer,
-  type TestContainer as LibsqlTestContainer,
+  createTestDatabase,
+  type TestDatabase,
 } from "@repo/core/adapters/libsql/__tests__/helpers";
 import { createSyncServerContainer } from "@repo/core/application/di/syncServer";
 import type { SyncServerContainer } from "@repo/core/application/di/types";
@@ -27,17 +27,22 @@ const created = (id: string, title = "a") =>
 const renamed = (id: string, title: string, at = T0) =>
   wire("todo.renamed", id, { todoId: id, title }, at);
 const toggled = (id: string, completed: boolean, at = T0) =>
-  wire("todo.toggled", id, { todoId: id, completed }, at);
+  wire(
+    "todo.statusChanged",
+    id,
+    { todoId: id, status: completed ? "completed" : "active" },
+    at,
+  );
 const deleted = (id: string) => wire("todo.deleted", id, { todoId: id });
 
 describe("applyPushedEvent (libSQL)", () => {
-  let libsql: LibsqlTestContainer;
+  let libsql: TestDatabase;
   let server: SyncServerContainer;
   let applier: PushApplier;
   let published: SyncChange[];
 
   beforeEach(async () => {
-    libsql = await createLibsqlTestContainer();
+    libsql = await createTestDatabase();
     server = createSyncServerContainer({
       db: libsql.db,
       logger: new FakeLogger(),
@@ -160,7 +165,7 @@ describe("applyPushedEvent (libSQL)", () => {
       { ...created(id), id: "not-a-uuid" },
       { ...created(id), aggregateId: "not-a-uuid" },
       wire("todo.created", id, { todoId: other, title: "a" }),
-      wire("todo.toggled", id, { todoId: id, completed: "yes" }),
+      wire("todo.statusChanged", id, { todoId: id, status: "yes" }),
     );
 
     expect(results.every((r) => r.kind === "rejected")).toBe(true);

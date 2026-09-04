@@ -1,3 +1,4 @@
+import { TodoTitle } from "@repo/core/domain/todo/valueObject";
 import {
   type FormEvent,
   memo,
@@ -21,7 +22,7 @@ import {
   useTodoListUi,
 } from "@/store/todoListUi";
 import { useTodo } from "@/store/todoQueries";
-import { renameTodoSchema, TODO_TITLE_MAX_LENGTH } from "../schema";
+import { renameTodoSchema } from "../schema";
 
 const validateRenameTodo = validateInput(renameTodoSchema);
 
@@ -78,9 +79,13 @@ export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
     setDraft(title);
   }, [title]);
 
+  // The checkbox is the one place a boolean exists; everything inward
+  // speaks in `TodoStatus`.
   const onToggle = (checked: boolean) => {
     setError(null);
-    actions.toggleTodo(id, checked).isPersisted.promise.catch(report);
+    actions
+      .setTodoStatus(id, checked ? "completed" : "active")
+      .isPersisted.promise.catch(report);
   };
 
   useEffect(() => {
@@ -168,7 +173,7 @@ export const TodoItem = memo(function TodoItem({ id, onDelete }: Props) {
             onKeyDown={(event) => {
               if (event.key === "Escape") setDraft(null);
             }}
-            maxLength={TODO_TITLE_MAX_LENGTH}
+            maxLength={TodoTitle.maxLength}
             // biome-ignore lint/a11y/noAutofocus: the field appears in response to the user's own action
             autoFocus
           />

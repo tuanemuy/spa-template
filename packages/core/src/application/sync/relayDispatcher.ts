@@ -3,12 +3,8 @@ import type {
   EventDispatcher,
   EventDispatchOutcome,
 } from "../workers/eventRelayWorker";
-import type {
-  PushOutcome,
-  PushResult,
-  SyncChange,
-  SyncGateway,
-} from "./gateway";
+import type { SyncChange } from "./change";
+import type { PushOutcome, PushResult, SyncGateway } from "./gateway";
 
 /** What the last push taught us about the connection to the server. */
 export type TransportState = "online" | "offline" | "unauthorized" | "outdated";

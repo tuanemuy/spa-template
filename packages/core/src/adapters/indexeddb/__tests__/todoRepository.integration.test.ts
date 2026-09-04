@@ -1,20 +1,23 @@
 import { isConflictError, isSystemError } from "@repo/core/application/errors";
 import type { ExpectedVersion } from "@repo/core/domain/common/transactionalRepository";
 import { Todo } from "@repo/core/domain/todo/entity";
-import { TodoId } from "@repo/core/domain/todo/valueObject";
+import { TodoId, TodoTitle } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it } from "vitest";
 import { FakeIdGenerator } from "../../../application/__tests__/fakes";
 import { readTodoRows, setupTestContainer } from "./helpers";
 
 const ids = new FakeIdGenerator();
 const T0 = new Date("2026-01-01T00:00:00.000Z");
-const FIXED_NOW = new Date("2026-02-02T00:00:00.000Z");
+const T1 = new Date("2026-02-02T00:00:00.000Z");
 
 const make = (title: string) =>
-  Todo.create({ id: TodoId.create(ids.next()), title }, T0).entity;
+  Todo.create(
+    { id: TodoId.create(ids.next()), title: TodoTitle.create(title) },
+    T0,
+  ).entity;
 
 describe("IndexedDbTodoRepository", () => {
-  const get = setupTestContainer({ clock: { now: () => FIXED_NOW } });
+  const get = setupTestContainer();
 
   it("round-trips an inserted todo through findById with its version token", async () => {
     const { container } = get();
@@ -68,7 +71,8 @@ describe("IndexedDbTodoRepository", () => {
     await container.unitOfWorkProvider.run(async ({ todoRepository }) => {
       const found = await todoRepository.findById(b.id);
       if (!found) throw new Error("expected b");
-      await todoRepository.delete(b.id, found.expectedVersion);
+      const { entity: tombstone } = Todo.delete(found.entity, T1);
+      await todoRepository.delete(tombstone, found.expectedVersion);
     });
 
     const viaUow = await container.unitOfWorkProvider.run(
@@ -76,11 +80,11 @@ describe("IndexedDbTodoRepository", () => {
     );
     expect(viaUow.map((t) => t.title)).toEqual(["c", "a"]);
 
-    const viaReader = await container.todoRepository.findAll();
+    const viaReader = await container.todoReader.findAll();
     expect(viaReader).toEqual(viaUow);
   });
 
-  it("delete writes a tombstone stamped by the adapter clock", async () => {
+  it("delete writes the domain's tombstone in place of the row", async () => {
     const { container, db } = get();
     const todo = make("bye");
 
@@ -90,12 +94,13 @@ describe("IndexedDbTodoRepository", () => {
     await container.unitOfWorkProvider.run(async ({ todoRepository }) => {
       const found = await todoRepository.findById(todo.id);
       if (!found) throw new Error("expected todo");
-      await todoRepository.delete(todo.id, found.expectedVersion);
+      const { entity: tombstone } = Todo.delete(found.entity, T1);
+      await todoRepository.delete(tombstone, found.expectedVersion);
     });
 
     const rows = await readTodoRows(db);
     expect(rows).toEqual([
-      { id: todo.id, status: "deleted", deletedAt: FIXED_NOW.getTime() },
+      { id: todo.id, status: "deleted", deletedAt: T1.getTime() },
     ]);
 
     const found = await container.unitOfWorkProvider.run(({ todoRepository }) =>
@@ -113,12 +118,13 @@ describe("IndexedDbTodoRepository", () => {
     });
 
     const stale = 7 as ExpectedVersion<Todo>;
+    const { entity: tombstone } = Todo.delete(todo, T1);
     for (const op of ["save", "delete"] as const) {
       let caught: unknown;
       try {
         await container.unitOfWorkProvider.run(async ({ todoRepository }) => {
           if (op === "save") await todoRepository.save(todo, stale);
-          else await todoRepository.delete(todo.id, stale);
+          else await todoRepository.delete(tombstone, stale);
         });
       } catch (error) {
         caught = error;
@@ -137,7 +143,7 @@ describe("IndexedDbTodoRepository", () => {
 
     let caught: unknown;
     try {
-      await container.todoRepository.findAll();
+      await container.todoReader.findAll();
     } catch (error) {
       caught = error;
     }

@@ -29,7 +29,7 @@ packages/
    └─ src/
       ├─ domain/      # entities, value objects, port interfaces, domain events, applyEvent
       ├─ application/ # use cases, UoW, cross-cutting ports (clock / id / logger), DI containers
-      ├─ adapters/    # indexeddb (browser), libsql (sync server), http (SyncGateway), node
+      ├─ adapters/    # indexeddb (browser), libsql (sync server), http (SyncGateway)
       └─ lib/         # structural primitives shared by every layer (e.g. CodedError)
 apps/
 ├─ sync-server/       # @repo/sync-server — Hono sync server (push / pull / ws, serves dist/ in production)

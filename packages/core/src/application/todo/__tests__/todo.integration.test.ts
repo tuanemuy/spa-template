@@ -1,10 +1,16 @@
-import * as schema from "@repo/core/adapters/libsql/schema";
+// The usecases over the browser runtime: `fake-indexeddb` gives the real
+// adapter, so what is pinned here is the unit of work's behaviour under
+// the usecase (atomic todo + outbox, OCC) rather than the usecase alone.
+import {
+  readOutboxRows,
+  readTodoRows,
+  setupTestContainer,
+} from "@repo/core/adapters/indexeddb/__tests__/helpers";
 import { isBusinessRuleError } from "@repo/core/domain/error";
 import { Todo } from "@repo/core/domain/todo/entity";
 import { TodoId } from "@repo/core/domain/todo/valueObject";
 import { describe, expect, it } from "vitest";
 import { FakeIdGenerator } from "../../__tests__/fakes";
-import { setupTestContainer } from "../../__tests__/helpers";
 import { isConflictError, isNotFoundError } from "../../errors";
 import { changeTodoStatus } from "../changeTodoStatus";
 import { createTodo } from "../createTodo";
@@ -15,10 +21,10 @@ import { deleteTodo } from "../deleteTodo";
 const ids = new FakeIdGenerator();
 
 describe("createTodo integration", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
   it("rejects an id that does not match the deployment's id format", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     let caught: unknown;
     try {
@@ -34,79 +40,62 @@ describe("createTodo integration", () => {
       expect(caught.code).toBe("TODO_INVALID_ID");
     }
 
-    const rows = await container.db.select().from(schema.todos);
-    expect(rows).toHaveLength(0);
+    expect(await readTodoRows(db)).toHaveLength(0);
   });
 
   it("commits todo + outbox entry in the same transaction", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const { todo } = await createTodo({
       container,
       input: { id: ids.next(), title: "atomic" },
     });
 
-    const rows = await container.db.select().from(schema.todos);
+    const rows = await readTodoRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.id).toBe(todo.id);
 
-    const outbox = await container.db.select().from(schema.outboxEvents);
+    const outbox = await readOutboxRows(db);
     expect(outbox).toHaveLength(1);
-    expect(outbox[0]?.eventType).toBe("todo.created");
+    expect(outbox[0]?.type).toBe("todo.created");
     expect(outbox[0]?.processedAt).toBeNull();
   });
 });
 
 describe("concurrent deleteTodo", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
-  it("only one concurrent delete succeeds; the other rejects with a NotFound or Conflict error", async () => {
-    const container = getContainer();
+  it("only one concurrent delete succeeds; the other finds the tombstone", async () => {
+    const { container, db } = get();
     const { todo } = await createTodo({
       container,
       input: { id: ids.next(), title: "race" },
     });
 
+    // IndexedDB serialises `readwrite` transactions over the same stores,
+    // so the second unit of work runs after the first committed and its
+    // `findById` sees the tombstone as "absent".
     const results = await Promise.allSettled([
       deleteTodo({ container, input: { id: todo.id } }),
       deleteTodo({ container, input: { id: todo.id } }),
     ]);
 
-    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const rejected = results.filter((r) => r.status === "rejected");
-
-    expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
+    expect(isNotFoundError(rejected[0]?.reason)).toBe(true);
 
-    const rejection = rejected[0];
-    if (rejection && rejection.status === "rejected") {
-      // The deferred-batch UoW lets both UoWs see the row at find time,
-      // then surfaces the racing loser one of two ways depending on
-      // batch interleaving:
-      //   - the loser's UoW finds nothing  → NotFoundError surfaced
-      //     by the usecase                   (interleaving A);
-      //   - the loser hits the OCC guard   → ConflictError on the
-      //     `_occ_guard` CHECK violation     (interleaving B).
-      // Both indicate "the row was already deleted by the racing peer".
-      // The non-determinism is inherent to the deferred-batch model
-      // (no interactive transactions); the OCC token contract still
-      // holds — both UoWs go through `findById` and the loser
-      // is caught either before or at flush time.
-      const reason = rejection.reason;
-      expect(isNotFoundError(reason) || isConflictError(reason)).toBe(true);
-    }
-
-    const rows = await container.db.select().from(schema.todos);
+    const rows = await readTodoRows(db);
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.deletedAt).not.toBeNull();
+    expect(rows[0]?.status).toBe("deleted");
   });
 });
 
 describe("concurrent changeTodoStatus", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
-  it("two concurrent change-status commands either both succeed or one raises ConflictError", async () => {
-    const container = getContainer();
+  it("two concurrent identical status changes both succeed and write one transition", async () => {
+    const { container, db } = get();
     const { todo } = await createTodo({
       container,
       input: { id: ids.next(), title: "race-status" },
@@ -123,19 +112,19 @@ describe("concurrent changeTodoStatus", () => {
       }),
     ]);
 
-    // Without an OCC retry layer, one writer may lose to optimistic-lock; the
-    // other must always succeed and the row must end up completed.
-    const fulfilled = results.filter((r) => r.status === "fulfilled");
-    expect(fulfilled.length).toBeGreaterThanOrEqual(1);
+    // The second one observes the first's result and is a no-op.
+    expect(results.every((r) => r.status === "fulfilled")).toBe(true);
 
-    const rows = await container.db.select().from(schema.todos);
+    const rows = await readTodoRows(db);
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.status).toBe("completed");
-    expect(rows[0]?.version).toBe(1);
+    const row = rows[0];
+    expect(row?.status).toBe("completed");
+    if (row?.status !== "deleted") expect(row?.version).toBe(1);
+    expect(await readOutboxRows(db)).toHaveLength(2);
   });
 
   it("repository rejects with ConflictError when saving with a stale captured token", async () => {
-    const container = getContainer();
+    const { container, db } = get();
     const { todo: created } = await createTodo({
       container,
       input: { id: ids.next(), title: "stale-read" },
@@ -157,58 +146,52 @@ describe("concurrent changeTodoStatus", () => {
       input: { id: created.id, status: "completed" },
     });
 
-    if (!Todo.isActive(stale.entity)) {
-      expect.fail("expected stale read to still be active");
-      return;
-    }
-    const { entity: staleMutation } = Todo.complete(
+    const { entity: staleMutation } = Todo.setStatus(
       stale.entity,
+      "completed",
       new Date("2026-01-01T00:00:00.000Z"),
     );
 
     let caught: unknown;
-    let resolved = false;
     try {
       await container.unitOfWorkProvider.run(async ({ todoRepository }) => {
         await todoRepository.save(staleMutation, stale.expectedVersion);
       });
-      resolved = true;
+      expect.fail("stale save should have thrown");
     } catch (error) {
       caught = error;
     }
-    if (resolved) expect.fail("stale save should have thrown");
     expect(isConflictError(caught)).toBe(true);
     if (isConflictError(caught)) {
       expect(caught.code).toBe("OPTIMISTIC_LOCK_FAILURE");
     }
 
-    const rows = await container.db.select().from(schema.todos);
+    const rows = await readTodoRows(db);
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.status).toBe("completed");
-    expect(rows[0]?.version).toBe(1);
+    const row = rows[0];
+    expect(row?.status).toBe("completed");
+    if (row?.status !== "deleted") expect(row?.version).toBe(1);
   });
 });
 
 describe("findAll through the unit of work", () => {
-  const getContainer = setupTestContainer();
+  const get = setupTestContainer();
 
   it("returns todos newest first by id and does not produce outbox events", async () => {
-    const container = getContainer();
+    const { container, db } = get();
 
     const first = ids.next();
     const second = ids.next();
     await createTodo({ container, input: { id: first, title: "first" } });
     await createTodo({ container, input: { id: second, title: "second" } });
 
-    const beforeRows = await container.db.select().from(schema.outboxEvents);
-    const beforeCount = beforeRows.length;
+    const before = (await readOutboxRows(db)).length;
 
     const all = await container.unitOfWorkProvider.run(({ todoRepository }) =>
       todoRepository.findAll(),
     );
     expect(all.map((todo) => todo.id)).toEqual([second, first]);
 
-    const afterRows = await container.db.select().from(schema.outboxEvents);
-    expect(afterRows).toHaveLength(beforeCount);
+    expect(await readOutboxRows(db)).toHaveLength(before);
   });
 });

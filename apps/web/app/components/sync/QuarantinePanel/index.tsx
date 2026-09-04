@@ -6,7 +6,7 @@ import { useSyncStatus } from "@/sync/useSyncStatus";
 
 const EVENT_LABEL: Record<string, string> = {
   "todo.created": "作成",
-  "todo.toggled": "状態変更",
+  "todo.statusChanged": "状態変更",
   "todo.renamed": "名前変更",
   "todo.deleted": "削除",
 };
