@@ -1,8 +1,12 @@
-# Runtime: Node.js + libSQL (standalone)
+# Runtime: the sync server (Node.js + libSQL)
 
-Single-process runtime backed by an embedded libSQL file. No Docker, no Cloudflare account required. The full Outbox / domain-event lifecycle (relay → consumer → pruner) runs inside the same process as the HTTP server.
+`apps/sync-server` is the only server in this template. It is a single Node process — Hono on `@hono/node-server`, backed by an embedded libSQL file — that does three things:
 
-This is the default runtime: `pnpm dev` / `pnpm build` / `pnpm start` all alias to the `:node` variants. See [`runtime_cloudflare.md`](./runtime_cloudflare.md) for the Workers runtime.
+1. applies events pushed by replicas, serialised, assigning the monotonic `sync_seq`,
+2. serves snapshots to replicas that are catching up (`/sync/pull`) and streams commits to those that are connected (`/sync/ws`),
+3. in production, serves the built SPA (`apps/web/dist`) so the app and its API share one origin.
+
+It never runs a usecase. Replicas own the mutation path; the server applies the same pure `applyTodoEvent` to reach the same result, and its job is ordering and delivery. There is no authentication yet — see *Known limitations*.
 
 ## Table of contents
 
@@ -10,10 +14,14 @@ This is the default runtime: `pnpm dev` / `pnpm build` / `pnpm start` all alias 
 - [Environment variables](#environment-variables)
 - [The libSQL data file](#the-libsql-data-file)
 - [SQLite PRAGMAs applied at boot](#sqlite-pragmas-applied-at-boot)
-- [Worker runner (relay / consumer / pruner)](#worker-runner-relay--consumer--pruner)
+- [Endpoints](#endpoints)
+- [Single-writer application](#single-writer-application)
+- [Retention and pruning](#retention-and-pruning)
+- [Static serving](#static-serving)
+- [Protocol versioning](#protocol-versioning)
 - [Migrations](#migrations)
 - [Graceful shutdown](#graceful-shutdown)
-- [Single-process operational constraints](#single-process-operational-constraints)
+- [Operational constraints](#operational-constraints)
 - [Logging and observability](#logging-and-observability)
 - [Known limitations](#known-limitations)
 
@@ -21,171 +29,185 @@ This is the default runtime: `pnpm dev` / `pnpm build` / `pnpm start` all alias 
 
 ```bash
 pnpm install
-cp apps/web/.env.example apps/web/.env
-pnpm db:generate           # generate SQL from the Drizzle schema
-pnpm db:migrate            # creates apps/web/data/ and applies migrations
-pnpm dev                   # http://localhost:3000
+pnpm dev                   # web on :3000 + sync server on :3001; Vite proxies /sync (ws included)
 ```
 
-For a production build:
+Migrations run on boot, and `apps/sync-server/data/` is created if missing, so nothing else is needed for development. To run the server alone: `pnpm dev:sync`.
+
+Production:
 
 ```bash
-pnpm build                 # vite build with the Node target (vite.config.node.ts)
-pnpm start                 # tsx apps/web/scripts/listen.node.ts — boots @hono/node-server
+pnpm build                                 # → apps/web/dist
+STATIC_ROOT=../web/dist pnpm start         # one process: /sync + static files
 ```
 
-The flow:
+`pnpm start` delegates to `tsx src/main.ts` inside `apps/sync-server`, which is also why `STATIC_ROOT` and the default `DATABASE_URL` are relative to that directory.
 
-1. `vite build --config vite.config.node.ts` writes a fetch-handler bundle to `apps/web/dist/server/server.node.js`.
-2. `apps/web/scripts/listen.node.ts` dynamically imports the bundle, calls its `boot()` to construct the libSQL client + DI container + worker runner, then registers the handler with `@hono/node-server`.
-3. SIGTERM / SIGINT triggers the shutdown sequence described below.
+The boot sequence (`src/main.ts`): load and validate env → open libSQL, apply PRAGMAs, run migrations (`src/database.ts`) → build the `SyncServerContainer` → create the change hub → `createSyncApp` → `serve` with a `ws` WebSocket server → start the prune timer (which also runs once immediately) → register SIGTERM / SIGINT.
 
 ## Environment variables
 
-The launchers and the migrator read `process.env` only — env injection happens at the invocation, uniformly across runtimes. The `start:node` / `start:node:prod` / `db:migrate:node` scripts pass `--env-file-if-exists=.env` (resolved against `apps/web`, the scripts' cwd), so copy `apps/web/.env.example` to `apps/web/.env` and edit it; variables already present in the environment win over the file. The schema is validated at boot in `packages/core/src/application/di/serverNode.ts`.
+Read from `process.env` only — the server does **not** load `.env` files. Export them in your shell (direnv, see `.envrc.example`), pass them on the command line, or set them in your process manager / container. The schema is `src/env.ts`; an invalid value aborts the boot with the zod message rather than starting in a half-configured state.
 
-For `pnpm dev` the vite dev server does not load `.env` files into `process.env`; export the variables in your shell (e.g. via direnv — see `.envrc.example`).
-
-| Variable                  | Required | Default                  | Purpose                                                                                              |
-| ------------------------- | -------- | ------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`            | yes      | `file:./data/app.db`     | libSQL URL. `file:` opens an embedded SQLite file; `:memory:` is ephemeral; `libsql://` is remote.   |
-| `APP_URL`                 | yes      | `http://localhost:3000`  | Public origin used to build absolute URLs (canonical / OG image / OAuth callbacks).                  |
-| `PORT`                    | no       | `3000`                   | HTTP listener port.                                                                                  |
-| `HOSTNAME`                | no       | `0.0.0.0`                | HTTP listener bind address.                                                                          |
-| `DATABASE_AUTH_TOKEN`     | no       | (unset)                  | Bearer token for remote libSQL / Turso. Leave unset for local files.                                 |
-| `DATABASE_ENCRYPTION_KEY` | no       | (unset)                  | Encryption key for encrypted libSQL databases. Leave unset for plaintext.                            |
-| `OUTBOX_BATCH_SIZE`       | no       | `25`                     | Max outbox rows claimed per relay tick.                                                              |
-| `OUTBOX_LEASE_MS`         | no       | `30000`                  | Lease window (ms) before a stuck claim becomes reclaimable.                                          |
-| `OUTBOX_MAX_ATTEMPTS`     | no       | `3`                      | Per-event max attempts before quarantine (`failed_at` stamp).                                        |
-| `OUTBOX_RETENTION_MS`     | no       | `604800000` (7 days)     | Retention window before processed outbox rows are pruned.                                            |
-
-The outbox tuning variables are shared with the Cloudflare runtime; the schema is declared once in `packages/core/src/application/di/env.ts` and consumed by both `serverNode.ts` and the wrangler `[vars]` readers.
+| Variable                   | Required | Default                  | Purpose                                                                                     |
+| -------------------------- | -------- | ------------------------ | ------------------------------------------------------------------------------------------- |
+| `PORT`                     | no       | `3001`                   | HTTP listener port. Vite's dev proxy targets `SYNC_SERVER_URL` (default `http://localhost:3001`). |
+| `HOSTNAME`                 | no       | `0.0.0.0`                | Bind address.                                                                                |
+| `DATABASE_URL`             | no       | `file:./data/sync.db`    | libSQL URL. `file:` opens an embedded SQLite file; `:memory:` is ephemeral; `libsql://` is remote. |
+| `DATABASE_AUTH_TOKEN`      | no       | (unset)                  | Bearer token for remote libSQL / Turso. Leave unset for local files.                        |
+| `DATABASE_ENCRYPTION_KEY`  | no       | (unset)                  | Encryption key for encrypted libSQL databases. Key management is yours.                     |
+| `STATIC_ROOT`              | no       | (unset)                  | Directory of the built SPA to serve. Unset in development, where Vite serves the app.       |
+| `SYNC_RETENTION_MS`        | no       | `2592000000` (30 days)   | How long tombstones and `processed_events` rows are kept. See *Retention and pruning*.      |
+| `SYNC_PRUNE_INTERVAL_MS`   | no       | `3600000` (1 hour)       | How often the prune sweep runs.                                                             |
 
 ## The libSQL data file
 
-`DATABASE_URL=file:./data/app.db` is resolved from the `@repo/web` workspace directory, so the default produces three files under `apps/web/data/`:
+The default `file:./data/sync.db` resolves against `apps/sync-server`, producing:
 
 ```
-apps/web/data/
-├─ app.db        # main database file
-├─ app.db-wal    # write-ahead log (created when PRAGMA journal_mode = WAL is on)
-└─ app.db-shm    # shared memory file used by WAL
+apps/sync-server/data/
+├─ sync.db        # main database file
+├─ sync.db-wal    # write-ahead log
+└─ sync.db-shm    # WAL shared-memory file
 ```
 
-`apps/web/data/` is gitignored, and `apps/web/scripts/migrate.node.ts` + `apps/web/app/server.node.ts` both create the parent directory at boot — libSQL's embedded driver does not create it automatically.
+`data/` is gitignored, and `src/database.ts` creates the parent directory at boot — libSQL's embedded driver does not.
+
+Tables (`packages/core/src/adapters/libsql/schema.ts`):
+
+| table | role on the server |
+| --- | --- |
+| `todos` | one row per aggregate, with `deleted_at` (tombstone) and `sync_seq` (the write counter the protocol is defined on) |
+| `processed_events` | applied event ids, for at-least-once deduplication |
+| `sync_state` | `seq` (last assigned `sync_seq`) and `pruned_seq` (highest pruned tombstone's seq) |
+| `outbox_events`, `_occ_guard` | unused by the sync server; they belong to the usecase path the schema also supports |
 
 ### Backup
 
-The database is plain SQLite. Two options:
+Plain SQLite, so either works:
 
-- **Cold copy** while the process is stopped:
+```bash
+# Cold copy, process stopped:
+cp apps/sync-server/data/sync.db apps/sync-server/data/backup-$(date +%Y%m%d).db
 
-  ```bash
-  # Stop the process and wait for graceful shutdown, then:
-  cp apps/web/data/app.db apps/web/data/backup-$(date +%Y%m%d).db
-  ```
+# Online, while running — concurrency-safe under WAL:
+sqlite3 apps/sync-server/data/sync.db ".backup apps/sync-server/data/backup-$(date +%Y%m%d).db"
+```
 
-- **Online backup** while the process is running, via the SQLite CLI's `.backup` command:
+The `-wal` / `-shm` sidecars need not be copied; SQLite reconstructs them on the next open. Restore by stopping the process, replacing `sync.db`, and starting again.
 
-  ```bash
-  sqlite3 apps/web/data/app.db ".backup apps/web/data/backup-$(date +%Y%m%d).db"
-  ```
-
-  `.backup` is concurrency-safe under WAL — readers and writers continue uninterrupted.
-
-The `*-wal` / `*-shm` sidecar files do **not** need to be copied; SQLite reconstructs them from the main file on next open. Restore by stopping the process, replacing `apps/web/data/app.db` with the backup, and starting again.
+**Restoring an older backup rewinds `sync_seq`.** Replicas hold cursors from the future and will not receive the changes the restored database re-assigns those seqs to. After a restore from a backup that is behind what clients have seen, force every replica to bootstrap — the blunt, reliable way is to bump `SYNC_PROTOCOL_VERSION`, which makes every client report `outdated` and reload onto a build whose first pull starts over.
 
 ## SQLite PRAGMAs applied at boot
 
-`packages/core/src/adapters/libsql/client.ts#applyPragmas` runs three statements after the client is constructed (unless `wal: false` is passed for `:memory:` / read-only test databases):
+`packages/core/src/adapters/libsql/client.ts` applies:
 
-| PRAGMA                  | Why                                                                                                                                                                                                       |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `journal_mode = WAL`    | Readers do not block the single writer. Matches the throughput model the deferred-batch UoW assumes.                                                                                                      |
-| `foreign_keys = ON`     | SQLite ships with FK enforcement off; D1 has it on by default. Without this PRAGMA the libSQL adapter would silently diverge for any future FK relation.                                                  |
-| busy timeout (client option, 5000 ms) | Gives a 5-second wait before a contended write surfaces as `SQLITE_BUSY`. Set via `createLibsqlClient({ busyTimeoutMs })` rather than a PRAGMA because the embedded driver reopens its connection per transaction. The UoW does not retry on `SQLITE_BUSY`, so this buffer is the only protection against transient contention from cron sweeps. |
+| setting | why |
+| --- | --- |
+| `journal_mode = WAL` | readers (`pull`) never block the single writer |
+| `foreign_keys = ON` | SQLite ships with enforcement off; keep it on so a future relation behaves |
+| busy timeout, 5000 ms (client option, not a PRAGMA) | the embedded driver reopens its connection per `transaction()`, so a `PRAGMA busy_timeout` on the first connection would not survive. Without the timeout two concurrent write transactions fail immediately with `SQLITE_BUSY` instead of serialising |
 
-## Worker runner (relay / consumer / pruner)
+## Endpoints
 
-`apps/web/app/worker/node/runner.ts#createNodeWorkerRunner` is the same-process orchestrator for the four roles that ship as separate Workers on Cloudflare.
+All three live under `/sync` and sit behind the protocol guard.
 
-| Role     | Cloudflare                              | Node                                                                                                              |
-| -------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Relay    | 5-minute cron + `RELAY` Service Binding | 60-second `setInterval` fallback + `InProcessRelayTrigger.kick()` from the request-path UoW (`setImmediate` fan)  |
-| Consumer | Queue subscriber                        | `InMemoryQueueDispatcher` — relay hands a decoded batch to the dispatcher, which invokes the consumer handler     |
-| Pruner   | Daily cron                              | 24-hour `setInterval`                                                                                             |
-| DLQ      | Dedicated Worker over `events-dlq`      | `processOutboxEvents` already logs `[outbox] quarantining event …` when `failed_at` is stamped — no separate sweep |
+| endpoint | request | response |
+| --- | --- | --- |
+| `POST /sync/push` | `{ events: WireEvent[] }`, at most 500 | `{ results: [{ kind, id, … }] }`, one per event, in request order |
+| `GET /sync/pull?since=<seq>&limit=<n>` | `since` defaults to `0`, `limit` to 200 (max 1000) | `{ changes, cursor, hasMore }`, or `410` when `since` predates a pruned tombstone |
+| `GET /sync/ws?protocol=<v>` | WebSocket upgrade | `{ type: "ready" }` once registered, then `{ type: "change", change }` per commit |
 
-`runner.start()`:
+Per-event `kind` on push: `applied`, `noop` (already in `processed_events`, or the event changes nothing), `retryable { reason }` (the aggregate's `created` has not arrived, or a storage conflict), `rejected { reason, change }` (a domain invariant or a malformed event — final, and carrying the server's current view of the aggregate so the client can roll back onto it).
 
-- Fires an immediate relay tick so a freshly-started process drains any backlog from a previous crash without waiting a full interval.
-- Registers the two intervals and `process.on("SIGTERM" | "SIGINT", …)` handlers.
-- Returns synchronously; the timers `unref` so short-lived scripts and tests can exit naturally.
+Validation is three-layered, as `CLAUDE.md` describes: an envelope violation is `400` for the whole request; a malformed event is `rejected(validation)` for that event alone; a `BusinessRuleError` is `rejected(business)`. Unknown `/sync/*` paths answer `404`; an unhandled throw is logged and answered `500`.
 
-Concurrent kicks are collapsed: the periodic fallback and request-path kicks share one in-flight slot, so the same outbox row is never claimed twice in the same tick. Lease semantics still apply across process restarts — a crashed worker's claim is reclaimable once `OUTBOX_LEASE_MS` lapses.
+`GET /sync/ws` never replays history — a client subscribes first, waits for `ready`, then pulls, so a commit landing between the two arrives on the socket rather than being missed.
 
-### Consumer handler
+## Single-writer application
 
-`consumerHandler` is a required dependency on `createNodeWorkerRunner` so wiring is explicit at the type level. `apps/web/app/server.node.ts` passes an inline `async () => {}` as the template default — replace it with your application-specific subscriber. Idempotency is enforced by the dispatcher before the handler runs, so handlers stay idempotent without per-handler bookkeeping.
+`createPushApplier` serialises every apply through one queue. Inside a single transaction the server checks `processed_events`, reads the aggregate's current state (tombstones included), applies `applyTodoEvent` with the event's own `occurredAt` as the clock, writes the snapshot at the next `sync_seq`, and records the event id. The broadcast to WebSocket subscribers happens immediately after the commit, still inside the serialised section, so subscribers observe commits in `seq` order even under concurrent pushes.
+
+Using `event.occurredAt` rather than the server clock is what lets a replica's rebase compute byte-identical timestamps, so the echo of its own push does not visibly change the row.
+
+The events of one push are applied **sequentially, in array order**: a client batches one aggregate's events in the order they happened, and `created` must land before `renamed`.
+
+## Retention and pruning
+
+Every `SYNC_PRUNE_INTERVAL_MS` (and once at boot) the server deletes tombstones and `processed_events` rows older than `SYNC_RETENTION_MS`, and records the highest pruned tombstone's seq in `sync_state.pruned_seq`.
+
+That counter is the contract with replicas: a `pull` with `0 < since < pruned_seq` cannot be served correctly (the replica would keep rows the server has forgotten were deleted), so it answers `410` and the replica bootstraps from scratch. `since = 0` is always servable and omits tombstones.
+
+Sizing: `SYNC_RETENTION_MS` is the longest a replica may stay offline and still catch up incrementally. Thirty days is the default; shorten it to keep the database small at the cost of more full bootstraps, lengthen it for clients that go away for months. `sync_state.seq` is stored rather than derived from `MAX(sync_seq)` precisely so pruning the newest row can never cause a seq to be reused.
+
+## Static serving
+
+With `STATIC_ROOT` set, the app serves that directory and falls back to `index.html` for client-side routes. Cache headers are set by a middleware:
+
+| path | `Cache-Control` |
+| --- | --- |
+| `/assets/*` | `public, max-age=31536000, immutable` (hashed filenames) |
+| everything else (`index.html`, `sw.js`, `manifest.webmanifest`, route fallbacks) | `no-cache` |
+
+`no-cache` means "revalidate", not "do not store": it is what lets a deploy be picked up on the next navigation and by the service worker's own update check. Getting this wrong is how a precached old shell becomes permanent.
+
+## Protocol versioning
+
+Every endpoint requires `X-Sync-Protocol: <SYNC_PROTOCOL_VERSION>` — the WebSocket takes it as `?protocol=` because browsers cannot set headers on an upgrade — and answers `426` otherwise. The client turns `426` into status `outdated`, stops relaying, and offers to fetch the new build and reload.
+
+Bump `SYNC_PROTOCOL_VERSION` (`packages/core/src/application/sync/wire.ts`) whenever the wire shape changes incompatibly. Deploy order matters: **ship the server first**. A new server rejects old clients with `426` and they recover by reloading; an old server would reject new clients the same way, but they cannot recover by reloading into a build the server still refuses.
 
 ## Migrations
 
-The canonical schema lives at `packages/core/src/adapters/d1/schema.ts`; `packages/core/src/adapters/libsql/schema.ts` re-exports it so both runtimes share an identical type-level surface.
+The libSQL schema (`packages/core/src/adapters/libsql/schema.ts`) is the artefact; generate SQL from it and commit what you generate.
 
 ```bash
-pnpm db:generate           # alias of db:generate:node
-pnpm db:generate:node      # drizzle-kit generate → packages/core/src/adapters/libsql/migrations/
-pnpm db:generate:cf        # drizzle-kit generate → packages/core/src/adapters/d1/migrations/ (mirror)
-pnpm db:migrate            # alias of db:migrate:node
-pnpm db:migrate:node       # tsx apps/web/scripts/migrate.node.ts — applies libSQL migrations
+pnpm db:generate        # drizzle-kit → packages/core/src/adapters/libsql/migrations
+pnpm db:migrate         # apply to the sync server's database
 ```
 
-Workflow:
+The server also applies migrations on boot (`runMigrations` in `src/database.ts`), so `db:migrate` is only needed to prepare a database without starting the server. Drizzle records applied migrations in `__drizzle_migrations` inside the database, so both paths are idempotent.
 
-1. Edit `packages/core/src/adapters/d1/schema.ts`.
-2. `pnpm db:generate:cf` to author the SQL (this is the source of truth).
-3. `pnpm db:generate:node` to mirror it under `packages/core/src/adapters/libsql/migrations/`.
-4. `pnpm db:migrate` to apply against the local libSQL file.
-
-Drizzle's programmatic migrator writes its bookkeeping into the `__drizzle_migrations` table inside the database, so re-running `pnpm db:migrate` is idempotent.
+`pnpm test:integration` runs `db:generate` first: the libSQL test harness refuses to start without a migration journal.
 
 ## Graceful shutdown
 
-`apps/web/scripts/listen.node.ts` and `apps/web/app/server.node.ts` both register SIGTERM / SIGINT handlers. The shutdown sequence:
+SIGTERM / SIGINT run one memoised sequence: stop the prune timer → close every WebSocket with `1001 server shutting down` → stop accepting connections → `client.close()` → `process.exit(0)`, with a 5-second unref'd timer that force-exits if a connection refuses to drain.
 
-1. `@hono/node-server` stops accepting new HTTP connections.
-2. `runner.stop()`:
-   1. Clears the relay / prune `setInterval`s and removes signal handlers.
-   2. `relayTrigger.stop()` rejects further `kick()` calls.
-   3. Awaits all tracked in-flight relay / prune ticks via the `pendingSweeps` set.
-   4. Calls the cleanup hook supplied at construction time, which `client.close()`s the libSQL handle.
-3. `process.exit(0)`.
+Nothing is lost on a hard kill either. An in-flight push is one transaction — it committed or it did not — and the client's outbox row stays claimed only until its lease lapses, after which it is redelivered. Dropped subscribers reconnect and pull the gap.
 
-The shutdown promise is memoised — calling `stop()` repeatedly (e.g. from a signal handler and again from a test teardown) is safe.
+`*.db-wal` / `*.db-shm` may remain on disk after a clean shutdown. That is normal; SQLite reuses them on the next open. Never delete them while the process is running.
 
-### `*.db-wal` / `*.db-shm` after shutdown
+## Operational constraints
 
-These sidecar files may remain on disk even after a clean shutdown; SQLite reclaims them lazily and reuses them on next open. This is normal — do not delete them while the process is running.
+The sync server is **single-process, single-writer** by design (`docs/architecture_spa.md` puts horizontal scaling out of scope). Two independent reasons:
 
-## Single-process operational constraints
+- libSQL's embedded driver does not coordinate across OS processes — two processes on one `file:` URL race on the WAL.
+- `sync_seq` assignment is serialised in-process, and the WebSocket hub is an in-process fan-out. A second process would issue overlapping seqs and would not see the other's commits.
 
-The Node runtime is **single-writer, single-process**. libSQL's embedded driver does not coordinate across OS processes (multiple processes opening the same `file:` URL race against each other on the WAL), and the worker runner assumes one in-flight relay loop at a time.
-
-Implications:
-
-- Run exactly one instance of `pnpm start` against a given `apps/web/data/app.db` path.
-- Horizontal scaling (multiple Node processes behind a load balancer sharing one DB file) is **not supported** in this template. Promote to the Cloudflare runtime, or front the libSQL data with a Turso remote URL (see *Known limitations* below).
-- Vertical scaling (a single beefier machine) works fine — WAL allows many concurrent readers against the single writer.
+So: run exactly one instance per database file. Vertical scaling is fine — WAL gives many concurrent readers against the one writer. Making this horizontal means moving seq assignment and the change fan-out into shared infrastructure; `SyncStore` and `ChangeHub` are the two seams where that would happen.
 
 ## Logging and observability
 
-The application uses the `ConsoleLogger` port (`packages/core/src/application/ports/logger.ts`) — every log line is `console.log` / `console.error` formatted as JSON-ish objects. On Cloudflare this is picked up by `wrangler tail` / Logpush; on Node the lines go straight to stdout / stderr and can be piped into any aggregator (journald, vector, etc).
+Everything goes through the `Logger` port; the default `ConsoleLogger` writes to stdout / stderr, so any aggregator (journald, vector, …) can take it. Lines worth alerting on:
 
-Structured logging via `pino` or similar is a deliberate non-goal of the current template (the Cloudflare runtime constrains the choices). It is on the open-issues list in `plan.md`.
+- `[sync] request failed` — an unhandled throw; the client saw `500`.
+- `[sync] prune failed` — the sweep threw. Repeated occurrences mean tombstones and `processed_events` grow without bound.
+- `[sync] websocket send failed` / `websocket error` — a broken subscriber; harmless individually, suspicious in bulk.
+
+There is no metrics endpoint. Useful ad-hoc queries:
+
+```sql
+SELECT value FROM sync_state WHERE key = 'seq';          -- head
+SELECT value FROM sync_state WHERE key = 'pruned_seq';   -- catch-up floor
+SELECT count(*) FROM todos WHERE deleted_at IS NOT NULL; -- tombstones awaiting prune
+SELECT count(*) FROM processed_events;                   -- dedupe table size
+```
 
 ## Known limitations
 
-- **Single-process only.** No clustering / multi-process worker fanout. If you need that, deploy the Cloudflare runtime.
-- **Turso remote mode is not exercised.** The libSQL client can in principle open a `libsql://` URL with `DATABASE_AUTH_TOKEN`, and the env schema accepts it, but the template does not ship operational guidance for remote mode (replication, embedded replica, sync strategy). Treat it as experimental.
-- **No application-level encryption-at-rest helper.** `DATABASE_ENCRYPTION_KEY` is passed straight to the driver; key management is your responsibility.
-- **No built-in DLQ surface.** Quarantined outbox rows (`failed_at IS NOT NULL`) are visible only through the log line `[outbox] quarantining event …` and direct SQL inspection. The CF runtime has a dedicated DLQ Worker; the Node runtime intentionally does not duplicate it.
+- **No authentication.** Every request is trusted. The hooks exist — the client already handles `401` by halting the relay and reporting `unauthorized` — but the server issues nothing and verifies nothing. Adding it means an auth middleware on `/sync/*` plus an actor check inside `applyPushedEvent`.
+- **Single process only.** No clustering, no multi-process fan-out. See *Operational constraints*.
+- **Remote (Turso) mode is not exercised.** The client accepts a `libsql://` URL with `DATABASE_AUTH_TOKEN`, but nothing here covers replication or embedded-replica strategy. Treat it as experimental — and note that a remote database does not by itself make the server horizontally scalable, because seq assignment and the change hub stay in-process.
+- **One workspace.** The schema has no tenant column; every replica of a deployment shares one dataset. The client already scopes its IndexedDB per workspace, so the server is the side that would need the column and the filter.
+- **No quarantine surface on the server.** A rejected event is the client's problem to display (`QuarantinePanel`); the server only logs and answers.

@@ -347,9 +347,21 @@ app shell CSS の `<head>` インライン化、テーマの事前適用、可�
 - manifest は `lang: "ja"`、アイコンは `public/icon.svg` 1 枚（`sizes: "any"`、`any` と `maskable`）。PNG の `apple-touch-icon` は用意していない。
 - 残している改善: `index` chunk が 700 KB 超（react-dom・TanStack DB・zod・core・cmdk・radix）で Vite の警告が出る。次の一手はパレット（`cmdk` + Radix `Dialog`）を `lazy()` で分けることだが、`modulepreload` で並列に取られるため初回表示には効かず、Phase 6 では見送った。
 
-### Phase 7: ドキュメント
+### Phase 7: ドキュメント（完了）
 
 CLAUDE.md の Frontend / Reference runtimes 節と `docs/frontend_implementation_example.md`、`docs/test.md` を SPA 版に書き直す。`docs/runtime_node.md` は同期サーバーの運用ガイドに改める。
+
+実装時の補足:
+
+- CLAUDE.md は Frontend 節を全面的に書き換えた（read path / write path / cross-tab / keyboard-first / loading と motion の 5 つ）。RSC 由来の「三層構成」「per-fragment streaming」「`router.invalidate()`」は消え、所有権の規則（in-item は行、list membership は一覧、delete は必ず一覧）だけが残った。理由が RSC ではなくなった（optimistic 削除で行が unmount される）ので、根拠の文だけ差し替えている。
+- Reference runtimes 節は「移行中」の但し書きを外して `## Runtimes` にした。Layers の Presentation は `apps/web/app/` 全体を指すよう改めた。`store/` と `sync/` が presentation 層であることは ADR の「レイヤー配置」に書いてあるが、CLAUDE.md 側の層の定義には反映されていなかった。
+- Key concepts に `Sync` を新設し、Unit of Work に IDB の制約（非 IDB の `await` 禁止、throw で abort、replica 側は OCC なし）を足した。Input validation はブラウザ側（フォーム + `validateSearch`）とサーバー側（`wire.ts` の 3 段）の両方を書いた。`application → presentation` の catch は「server function 境界」から「dispatch した component が `transaction.isPersisted` の rejection を受ける」に変わる。
+- `docs/frontend_implementation_example.md` は全面的に書き直した。RSC owner パターンの 4 分類は消え、代わりに起動シーケンス、read model（collection の 4 つの書き込み経路、live query の粒度）、mutation（optimistic action、所有権、エラー、境界バリデーション）、ドメイン追加の 8 ステップ、ルート、タブ間協調、コマンド / パレット、テーマ・モーション・PWA、ロードパス、アンチパターンで構成した。
+- `docs/test.md` は現行の 2 層（root の `vitest.config.ts` / `vitest.config.integration.ts`）に合わせ、port contract suite（`outboxRepository.contract.ts` を IDB / libSQL 双方から実行する）、増えた fake（`createFakeTabBus` / `createFakeLockManager` / `createInProcessSyncGateway`）、5 つのハーネス、「どの領域が何を固定しているか」の対応表を足した。unit が node 環境で、jsdom はファイル単位の pragma で opt-in することも明記した。
+- `docs/runtime_node.md` は同期サーバーの運用ガイドとして書き直した。ファイル名は ADR の記述に合わせて据え置き。env は `.env` を読まない（`process.env` のみ）こと、`SYNC_RETENTION_MS` が「replica がオフラインでいられる上限」であること、`no-cache` を外すと precache 済みの古い shell が固定化すること、プロトコル版を上げるときはサーバーを先にデプロイすること、バックアップからの巻き戻しは `sync_seq` を巻き戻すので全 replica の bootstrap が要ることを書いた。単一プロセス制約の理由も libSQL の driver と `sync_seq` / hub の 2 点に分けて明示した。
+- ADR の対象外だが `docs/backend_implementation_example.md` も直した。削除済みの `adapters/d1/`、`di/serverCloudflare.ts`、`di/containerStore.ts`、`domain/common/pagination.ts`、`presentation/errorResponse.ts` を参照したままだったため。特に「Outbox は順序保証なし」という記述は Phase 3 の aggregate 単位スケジューリングと矛盾するので、「同一 aggregate 内では順序が保たれる（だからサーバーは `missing` を `retryable` にできる）／aggregate を跨ぐと保証はない」に改めた。`EventDispatcher` のシグネチャ（バッチ受け取り）、4 つの outcome、`maxAttempts` の既定値 5、quarantine のカスケードと `requeueQuarantined` / `discardQuarantined` も追記した。
+- README の「移行中、Phase 1–4 完了」の但し書きを外し、4 つの doc へのリンクを足した。
+- コード側の JSDoc も 2 箇所直した。`TodoListSkeleton` と `RoutePendingFallback` が RSC のストリーミングを説明したままだったため。
 
 ## CLAUDE.md への影響
 

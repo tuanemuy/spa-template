@@ -14,10 +14,12 @@ function TodoItemSkeleton() {
 }
 
 /**
- * Suspense fallback for `/todo`'s deferred RSC list.
+ * What `/todo` shows while the todo collection hydrates from IndexedDB —
+ * once per session, before `isReady`. Mutations after that are optimistic
+ * and never reach this.
  *
- * Mirrors `TodoBoard`'s DOM (`h1` + create form + `ul > li`) so the streamed
- * content swaps in without layout shift. `role="status"` + `aria-busy` + the
+ * Mirrors `TodoBoard`'s DOM (`h1` + create form + `ul > li`) so the real
+ * list swaps in without layout shift. `role="status"` + `aria-busy` + the
  * sr-only label give one polite announcement for the whole loading region;
  * the child bars are `aria-hidden` (see `Skeleton`). Animation is disabled
  * under `prefers-reduced-motion`.

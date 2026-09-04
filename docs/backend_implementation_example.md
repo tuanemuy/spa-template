@@ -11,28 +11,31 @@ packages/core/src/
 ├── domain/
 │   ├── common/
 │   │   ├── event.ts               DomainEventBase, EventDraft, EventDecoder, WithEventDrafts
-│   │   └── pagination.ts
+│   │   ├── transactionalRepository.ts  the OCC-carrying base port
+│   │   └── version.ts
 │   ├── error.ts                   BusinessRuleError
 │   └── ${domain}/
 │       ├── entity.ts
 │       ├── valueObject.ts
 │       ├── events.ts
+│       ├── applyEvent.ts          pure event application — the conflict semantics of sync
 │       ├── errorCode.ts
 │       └── ports/${domain}Repository.ts
 ├── application/
-│   ├── di/types.ts                SharedDeps, RequestContainer, WorkerContainer, AppConfig
-│   ├── di/containerStore.ts       ContainerStore, installContainerStore, getInstalledStore, getContainer (shared)
-│   ├── di/serverCloudflare.ts     createRequestContainer, createWorkerContainer, readRequestServerConfig (CF runtime)
-│   ├── di/serverNode.ts           createNodeRequestContainer, createNodeWorkerContainer, readNodeServerEnv (Node runtime)
+│   ├── di/types.ts                SharedDeps + the container types (Request / Relay / Worker / Replica / Browser / SyncServer)
+│   ├── di/browser.ts              createBrowserContainer — opens IndexedDB and wires the browser runtime
+│   ├── di/syncServer.ts           createSyncServerContainer — wires the server over a migrated libSQL handle
 │   ├── ports/
-│   │   ├── clock.ts
-│   │   ├── idGenerator.ts
-│   │   ├── logger.ts
-│   │   └── outboxRepository.ts
-│   ├── errors/index.ts            NotFound / Conflict / Validation / SystemError + helpers
-│   ├── events/
-│   │   └── buildDecoder.ts
+│   │   ├── clock.ts, idGenerator.ts, logger.ts
+│   │   ├── outboxRepository.ts, idempotencyStore.ts, relayTrigger.ts
+│   │   ├── ${domain}Reader.ts     read-only port for the presentation read model
+│   │   ├── replicaUnitOfWork.ts   the replica-side transaction (todos + outbox + meta)
+│   │   ├── syncMetaRepository.ts, syncStore.ts
+│   │   └── __tests__/*.contract.ts  port contract suites every adapter runs
+│   ├── errors.ts                  NotFound / Conflict / Unauthorized / Forbidden / SystemError + helpers
+│   ├── events/buildDecoder.ts
 │   ├── execution/unitOfWork.ts    UnitOfWorkContext enumerates repository slots directly
+│   ├── sync/                      the pipeline both runtimes share (see below)
 │   ├── workers/
 │   │   ├── eventRelayWorker.ts
 │   │   └── outboxPrune.ts
@@ -42,25 +45,29 @@ packages/core/src/
 │       ├── eventDecoders.ts       outbox row → DomainEvent rehydration (lives in application because it depends on SystemError)
 │       ├── ${usecase}.ts
 │       └── __tests__/
-├── presentation/
-│   ├── errorResponse.ts             AppServerError, serializeError, extractSerializedError, httpStatusFor
-│   ├── errorResponseMiddleware.ts   errorResponseMiddleware (wraps inputValidator + handler)
-│   ├── errorDisplay.ts            displayError, sanitizeRouteError
-│   └── validator.ts               validateInput(schema) — transport-boundary shape check
-└── adapters/
-    └── d1/
-        ├── client.ts
-        ├── schema.ts              domain tables + `_occ_guard` (for OCC abort in the deferred-batch UoW)
-        ├── unitOfWork.ts          D1UnitOfWorkProvider that assembles a PendingBatch and flushes via db.batch()
-        ├── pendingBatch.ts        Drizzle BatchItem buffer + automatic OCC guard injection
-        ├── repositories/
-        │   ├── helpers.ts         mapDbError + isOccGuardViolation
-        │   ├── ${domain}Repository.ts
-        │   └── outboxRepository.ts
-        └── migrations/            SQL migrations read by wrangler
+├── adapters/
+│   ├── indexeddb/                 the browser's store: client, schema, repositories, unitOfWork, replicaUnitOfWork
+│   ├── libsql/                    the sync server's store: client, schema, pendingBatch, unitOfWork, repositories/, migrations/
+│   ├── http/syncGateway.ts        the client's SyncGateway over fetch + WebSocket
+│   └── node/                      in-process relay trigger, in-memory queue dispatcher
+└── lib/
+    ├── error.ts                   CodedError base + SerializedErrorBase / FieldErrors / SerializableError (structure only; the union is assembled in presentation)
+    └── serialQueue.ts             the serialiser the single-writer push applier is built on
+```
 
-packages/core/src/lib/
-└── error.ts                       CodedError base + SerializedErrorBase / FieldErrors / SerializableError interface (structure only; the union is assembled in presentation)
+The presentation layer lives in the app, not in `packages/core` — see `apps/web/app/presentation/` and `docs/frontend_implementation_example.md`.
+
+The sync pipeline (`application/sync/`) is where the two runtimes meet:
+
+```
+change.ts             SyncChange / TodoSnapshot and the conversions
+wire.ts               zod schemas for push / pull / ws + SYNC_PROTOCOL_VERSION
+gateway.ts            SyncGateway port, PushOutcome / PullOutcome
+applyPushedEvent.ts   server side: one event, one transaction, serialised
+applyRemoteChange.ts  replica side: snapshot in, pending events re-folded on top
+bootstrap.ts          full pull → one replica transaction
+downlink.ts           subscribe → ready → pull → drain the buffer
+relayDispatcher.ts    maps push verdicts onto outbox dispatch outcomes
 ```
 
 ## Domain Layer
@@ -199,11 +206,11 @@ Key points:
 
 ### Repository Port
 
-The base contract including OCC is already consolidated in `TransactionalRepository<TEntity, TId>` (`packages/core/src/domain/common/transactionalRepository.ts`). Each aggregate's port extends it and only adds read-only queries:
+The base contract including OCC is already consolidated in `TransactionalRepository<TEntity, TId>` (`packages/core/src/domain/common/transactionalRepository.ts`). Each aggregate's port extends it and only adds the read-only queries a usecase needs:
 
 ```ts
 export interface FooRepository extends TransactionalRepository<Foo, FooId> {
-  findPage(pagination: Pagination): Promise<PaginationResult<Foo>>;
+  findAll(): Promise<readonly Foo[]>;
 }
 ```
 
@@ -228,14 +235,15 @@ OCC is enforced at the type level with the `ExpectedVersion<Foo>` token:
 - only `findById` is the legitimate token-issuing point (a single `as` cast inside the adapter)
 - `save` / `delete` take the token as a required argument → "writing without reading" is a type error
 - `insert` is exclusively for initial persistence. Since no version exists yet, no OCC token is needed
-- read-only queries like `findPage` are defined separately on the concrete port
+- read-only queries a usecase needs (`findAll`) are defined separately on the concrete port
+- reads that are **not** part of a usecase — what the presentation read model hydrates and re-reads from — get their own port instead (`application/ports/todoReader.ts`). Keeping them off this interface is what prevents a read without declared write intent: every `findById` here hands back an OCC token
 
 Thanks to the phantom `T`, `ExpectedVersion<Foo>` and `ExpectedVersion<Bar>` are type-incompatible → **mixing up tokens between aggregates is a type error**. This severs the implicit connection of "the domain function bumps the version → the adapter recomputes `entity.version - 1`", giving a contract where the version observed at read time is carried straight through to the write.
 
 When adding a new domain:
 
 1. add one slot line to `UnitOfWorkContext` (`packages/core/src/application/execution/unitOfWork.ts`)
-2. in the D1 adapter (`packages/core/src/adapters/d1/unitOfWork.ts`), create the repository instance sharing the `PendingBatch` and stuff it into the context
+2. construct the repository inside each adapter's unit of work and put it in the context — `adapters/indexeddb/unitOfWork.ts` (sharing the open `readwrite` transaction) and `adapters/libsql/unitOfWork.ts` (sharing the `PendingBatch`)
 
 ```ts
 export interface UnitOfWorkContext {
@@ -296,6 +304,7 @@ export async function deleteFoo({
 Key points:
 
 - resolve `now` / `id` at the top of the usecase. The `EventId` is minted **by the UoW inside `collectEvents`** via `idGenerator`, so the usecase doesn't have to care
+- an aggregate whose id the UI has to know *before* the write settles takes the id as input instead of minting it (`CreateTodoInput.id`). The usecase then only verifies it against the deployment's format (`idGenerator.validate`), so a malformed id is refused here rather than surfacing later as a rehydration failure. Everything downstream — the optimistic row, the outbox rows, the server — uses that same id
 - there are 4 VO-construction sites: the entity factory, the lookup-key construction at the top of a mutate/delete usecase (`FooId.create(input.id)`), adapter rehydration, and the event decoder
 - domain functions return identity-less drafts, and you just pass them straight through with `collectEvents(drafts)`. No explicit type arguments needed
 - ride the Outbox pattern with `collectEvents` (flushed in the same tx)
@@ -305,48 +314,44 @@ There is intentionally no generic utility for OCC retry. `ConflictError` propaga
 
 ### Container Wiring
 
-Provide the container as **two independent types, one per scope**. Mix in `SharedDeps` (`clock` / `idGenerator` / `logger` / `shutdown`) by intersection, and have each scope hold only the fields that are needed in that scope alone.
+Containers are defined **one per scope**, as intersections over `SharedDeps` (`clock` / `idGenerator` / `logger`). A scope holds only what code in that scope may touch, so the type is the access control.
 
 ```ts
-export type SharedDeps = Readonly<{
-  clock: Clock;
-  idGenerator: IdGenerator;
-  logger: Logger;
-  shutdown: () => Promise<void>;
-}>;
+export type SharedDeps = Readonly<{ clock: Clock; idGenerator: IdGenerator; logger: Logger }>;
 
-// For usecases that mutate aggregates / SSR head. It does not hold `outboxRepository`
-// (writes happen from inside the UoW via `collectEvents`), nor `idempotencyStore`
-// (queue-consumer only).
-export type RequestContainer = SharedDeps &
-  Readonly<{ config: AppConfig; unitOfWorkProvider: UnitOfWorkProvider }>;
+// Mutation path. Deliberately without `outboxRepository`: a usecase enqueues
+// events through the UoW's `collectEvents`, never through the repository.
+export type RequestContainer = SharedDeps & Readonly<{ unitOfWorkProvider: UnitOfWorkProvider }>;
 
-// For relay / pruner / queue consumer / DLQ that read and write the outbox directly.
-// It does not hold `config` or `unitOfWorkProvider`.
-export type WorkerContainer = SharedDeps &
-  Readonly<{
-    outboxRepository: OutboxRepository;
-    idempotencyStore: IdempotencyStore;
-  }>;
+// Relay / pruner: reads and finalizes outbox rows without a unit of work.
+export type RelayContainer = SharedDeps & Readonly<{ outboxRepository: OutboxRepository }>;
+
+// Consumer: the relay deps plus the store that deduplicates at-least-once delivery.
+export type WorkerContainer = RelayContainer & Readonly<{ idempotencyStore: IdempotencyStore }>;
+
+// Downstream sync: what applyRemoteChange / bootstrap / the downlink need.
+export type ReplicaContainer = SharedDeps &
+  Readonly<{ replicaUnitOfWorkProvider: ReplicaUnitOfWorkProvider; syncMetaRepository: SyncMetaRepository }>;
 ```
+
+The two runtimes then compose them:
 
 ```ts
-export function createRequestContainer(
-  config: RequestServerConfig,
-): RequestContainer { /* ...UoW + AppConfig... */ }
+// The browser runs the whole pipeline in one process, so it is all three at once.
+export type BrowserContainer = RequestContainer & RelayContainer & ReplicaContainer &
+  Readonly<{ todoRepository: TodoReader }>;
 
-export function createWorkerContainer(env: ServerEnv): WorkerContainer {
-  /* ...outboxRepository + idempotencyStore... */
-}
+// The sync server runs no usecase; it applies pushed events through the store.
+export type SyncServerContainer = SharedDeps & Readonly<{ syncStore: SyncStore }>;
 ```
 
-Pass `idGenerator` to the `UnitOfWorkProvider`. It uses this to mint the `EventId` when `collectEvents` flushes drafts to the outbox. If you pass the same instance as the container's own `idGenerator`, swapping in a Fake for tests is a single-point change.
+Wiring lives in `di/browser.ts` (`createBrowserContainer` — opens the workspace IndexedDB database and returns `{ container, db, close, destroy }`) and `di/syncServer.ts` (`createSyncServerContainer` — takes an already-migrated libSQL handle; the caller owns the client lifecycle and the migration step).
 
-Consolidate the path that reads request-side env into `readRequestServerConfig()`. A worker just passes `env: ServerEnv` straight to `createWorkerContainer`, without going through `AppConfig` or the `relay` Service Binding (because a worker neither returns HTML nor kicks the relay).
+Pass `idGenerator` to the `UnitOfWorkProvider`. It uses it to mint the `EventId` when `collectEvents` flushes drafts to the outbox. Passing the same instance as the container's own `idGenerator` makes swapping in a fake for tests a single-point change.
 
-The test-only `TestContainer = RequestContainer & WorkerContainer & { db }` flattens the fields of both scopes into a single fat shape — a convenience type for co-locating usecase invocation and worker-pipeline verification within a test. Production code never holds this intersection directly; it always receives either `RequestContainer` or `WorkerContainer`.
+The test-only `TestContainer = RequestContainer & WorkerContainer & { db }` (`application/__tests__/helpers.ts`) flattens both scopes into one fat shape so a test can co-locate a usecase call and a worker-pipeline assertion. Production code never holds that intersection; it receives one scope.
 
-Transient lock contention such as `SQLITE_BUSY` is retried internally by `DrizzleSqliteUnitOfWorkProvider` (a driver-level concern, so the application layer doesn't touch it).
+Transient lock contention such as `SQLITE_BUSY` is absorbed by the driver's busy timeout, configured on the client (`adapters/libsql/client.ts`) — a driver-level concern the application layer does not touch.
 
 ## Adapter Layer
 
@@ -380,37 +385,52 @@ Key points:
 
 ### Unit of Work
 
-`packages/core/src/adapters/d1/unitOfWork.ts` implements `UnitOfWorkProvider.run(fn)`:
+Two adapters implement `UnitOfWorkProvider.run(fn)`; both make the aggregate write and the outbox append one atomic unit, and both mint `EventId`s inside `collectEvents` so domain factories stay identity-less.
 
-1. create a fresh `PendingBatch` (Drizzle BatchItem buffer)
-2. build the repository / outbox instances together with the shared PendingBatch and stuff them into `UnitOfWorkContext`
-3. pass `fn` a context that gathers the `collectEvents` buffer
-4. after `fn` resolves, stack the collected events onto the same PendingBatch
-5. flush atomically with `db.batch(pending.build())`
+**IndexedDB** (`adapters/indexeddb/unitOfWork.ts`) — one `run` is one `readwrite` transaction over `todos` and `outbox`. Two IndexedDB rules shape the contract:
 
-Because D1 has no interactive tx, writes are not executed one-by-one inside the UoW but accumulated in the PendingBatch. Reads are immediate, hitting the binding directly. An OCC mismatch aborts the entire batch via the CHECK constraint on the `_occ_guard` table and reaches the presentation layer as `ConflictError("OPTIMISTIC_LOCK_FAILURE")`.
+- a transaction auto-commits as soon as control returns to the event loop with no request in flight, so `fn` may only `await` repository calls on `ctx`. Awaiting anything else (a fetch, a timer, an unrelated promise) commits it early and every later repository call fails with a `SystemError`.
+- there is no explicit commit. `run` waits for `tx.done` before resolving, so the caller sees durable state, and calls `tx.abort()` when `fn` throws so partial writes are discarded.
 
-There is no application-level retry because driver-level transient errors are handled on the Cloudflare binding side.
+**libSQL** (`adapters/libsql/unitOfWork.ts`) — reads run immediately against `db`; writes accumulate on a `PendingBatch` and flush sequentially inside one interactive transaction. An OCC mismatch aborts the whole batch through the CHECK constraint on `_occ_guard` and surfaces as `ConflictError("OPTIMISTIC_LOCK_FAILURE")`. Read-your-write within the same UoW is intentionally unsupported.
+
+There is a third, narrower provider on the replica side: `ReplicaUnitOfWorkProvider` (`application/ports/replicaUnitOfWork.ts`) spans `todos` + `outbox` + `meta` and has no OCC, because it applies what the server has already decided — write the snapshot, re-fold the aggregate's pending events on top, move the cursor, all or nothing.
+
+There is no application-level retry on either: driver-level transient errors are absorbed below (the busy timeout), and `ConflictError` is a real outcome the caller must handle.
 
 ## Outbox Worker
 
 ```ts
 import { processOutboxEvents } from "@repo/core/application/workers/eventRelayWorker";
 
-await processOutboxEvents(container, async (event) => {
-  // switch on event.type and dispatch to the downstream handler
-}, { batchSize: 100 });
+// The dispatcher takes a whole claimed batch and returns one outcome per event.
+await processOutboxEvents(
+  container,
+  async (events) => events.map((event) => ({ kind: "success", id: event.id })),
+  { batchSize: 100 },
+);
 ```
+
+`EventDispatcher<TDetail>` is `(events: readonly DomainEvent[]) => Promise<readonly EventDispatchOutcome<TDetail>[]>`. Returning one outcome per event, rather than throwing, is what lets a batch partially succeed. The four outcomes and what `finalize` does with each:
+
+| outcome | effect on the row |
+| --- | --- |
+| `success` | marked processed |
+| `failure` | `attempts + 1`, backoff; quarantined past `maxAttempts` (default 5) |
+| `unreachable` | the claim is released; `attempts` and `nextAttemptAt` are untouched |
+| `permanent` | quarantined regardless of `attempts`, carrying a `detail` for the caller |
+
+`permanent.detail` is typed by `TDetail`, so a dispatcher can hand its caller something structured with the failure. The sync relay uses it for the server's `SyncChange`: `processOutboxEvents` calls `onFinalized({ processed, failed, released, permanent })` after finalizing, and the runner feeds each `detail` to `applyRemoteChange(change, { advanceCursor: false })` — which is how a rejected local change is rolled back onto the server's view.
 
 ### Delivery contract (pitfalls the consumer implementation must guard against)
 
-As stated in the CLAUDE.md key concepts, the Outbox operates with **at-least-once delivery / no ordering**. Write the consumer on that premise. The "why" of the principle is in CLAUDE.md; here we expand on "what the implementation must guard against".
+As stated in the CLAUDE.md key concepts, the Outbox operates with **at-least-once delivery**, and rows are **ordered by insertion and scheduled per aggregate**. Write the consumer on that premise. The "why" of the principle is in CLAUDE.md; here we expand on "what the implementation must guard against".
 
 - **At-least-once (the same event arrives two or more times)** — the relay worker operates in the order "dispatch succeeds → update the outbox row's `processed_at`". If dispatch goes through but the process dies just before the update, the same event is re-dispatched in the next round. Write the consumer so that **processing the same event N times produces the same result**, either via `event.id`-based dedupe (a processed-id table / unique index) or a natural-key upsert. Code that assumes "trigger a side effect exactly once" (the "fire-and-forget" of external sends, billing, notifications) will duplicate the moment at-most-once breaks.
-  - The `IdempotencyStore` port bundled with the template (the `processed_events` table + D1 `INSERT OR IGNORE` to claim) is the minimal implementation of a "processed-id table". `handleQueue` calls `markProcessed(event.id)` before running the handler, and if `alreadyProcessed: true` it skips the handler and acks. Follow the same pattern when writing new consumers.
+  - The `IdempotencyStore` port bundled with the template (the `processed_events` table, claimed with `INSERT OR IGNORE`) is the minimal implementation of a "processed-id table". Call `markProcessed(event.id)` before running the handler and skip the handler when it reports `alreadyProcessed: true`; `adapters/node/inMemoryQueueDispatcher.ts` is the worked example. The sync server does the same thing inline: `applyPushedEvent` checks `processed_events` inside the transaction that applies the event.
   - **Stamp first vs stamp inside handler** — the template default is stamp first (claim → handler → ack). This order is safe if you write the handler as an idempotent overwrite (a projection UPSERT, etc.) whose result is unchanged on re-run. Conversely, when you want to **roll back the side effect and the stamp together** (the one-shot kind of external send, billing, notification), wrap the handler in `UnitOfWorkProvider.run` and put `markProcessed` and the side-effect write in the same batch within that UoW.
-- **No ordering (zero ordering guarantee)** — each row is rescheduled individually based on its `next_attempt_at` (spread out by backoff + jitter) and `attempts`, so an ordering where `foo.updated` / `foo.deleted` arrives before `foo.created` happens routinely. Don't write consumer-side logic that assumes a state transition like "if I see `deleted`, I must have seen `created`". If you need order, either **read the aggregate's current state before deciding**, or make the event self-contained by putting all the required state into the event payload.
-- **Quarantine (isolating poison rows)** — a row whose `attempts` reaches `maxAttempts` (default 2) gets `failed_at` set and is quarantined. A partial index drops it from `claimPending`, so a poison row doesn't block the hot path. To re-kick, reset `failed_at` / `next_attempt_at` to NULL and reset `attempts` to 0. Decode failures (payload schema mismatch) ride the same retry path — after fixing the schema, re-kick and it is re-dispatched. The relay's `maxAttempts` × the consumer's `1 + max_retries` (`wrangler.consumer.toml`) = the total number of attempts visible to the user. The rule of thumb is to keep this as a product of small values; setting one side to 5 inflates to 25 attempts even if the other is only 5.
+- **Ordering, and its limits** — within one aggregate, order holds: rows are claimed in insertion order, an aggregate's rows are claimed together and never split across batches, and a head row that is backing off holds back everything behind it. So a consumer may rely on `foo.created` arriving before `foo.renamed` *for the same aggregate* — which is exactly what lets the sync server treat "no aggregate yet" as `retryable` rather than an error. Across aggregates there is no ordering at all; never write logic that assumes two aggregates' events interleave in a particular way. Even within an aggregate, at-least-once means a redelivery can revisit an earlier event, so the handler still has to be idempotent.
+- **Quarantine (isolating poison rows)** — a row whose `attempts` reaches `maxAttempts` (default 5) gets `failed_at` set, and the quarantine **cascades to the aggregate's remaining unprocessed rows** — holding back the later events of a change that could not be applied is the whole point of ordering per aggregate. A partial index drops quarantined rows from `claimPending`, so a poison row does not block the hot path. Recovery is by port method, not by SQL: `requeueQuarantined(aggregateId)` re-dispatches in insertion order with a fresh budget, `discardQuarantined(aggregateId)` drops the rows. Decode failures (payload schema mismatch) ride the same path — fix the schema, requeue, and they are re-dispatched. In the browser this is a user-facing surface (`QuarantinePanel`), so keep `maxAttempts` small enough that a genuinely broken change reaches the user rather than retrying silently for hours.
 - **Multi-worker safety (claim/lease)** — a row is locked within a single claim+select transaction and becomes invisible to other workers for the lease period. On worker crash, the row is re-claimable once the lease expires. Even with multiple workers running, the same row is not dispatched twice.
 
 ### Key points
@@ -445,8 +465,8 @@ await pruneOutbox(container, { retentionMs: 7 * 86_400_000 }); // retain for 7 d
 | Layer | Error type | Location |
 |---|---|---|
 | Domain | `BusinessRuleError<FooErrorCode>` | `packages/core/src/domain/error.ts` |
-| Application | `NotFoundError`, `ConflictError`, `ValidationError`, `SystemError` | `packages/core/src/application/errors.ts` |
-| Presentation | `AppServerError` | `apps/web/app/presentation/errorResponse.ts` |
+| Application | `NotFoundError`, `ConflictError`, `UnauthorizedError`, `ForbiddenError`, `SystemError` | `packages/core/src/application/errors.ts` |
+| Presentation | `InputValidationError` | `apps/web/app/presentation/validator.ts` |
 
 Every error class extends the abstract base `CodedError<TCode extends string>` in `packages/core/src/lib/error.ts`. The base class owns the `code: TCode` field, a default `retryable: false` getter, and the abstract method `toSerialized()`. The base's return type is the structural `SerializedErrorBase & { kind: string }`, and each subclass narrows it via override to its own `kind`-tagged variant.
 
@@ -454,4 +474,4 @@ Every error class extends the abstract base `CodedError<TCode extends string>` i
 
 `BusinessRuleError<TCode extends string = never>` defaults to `never`. Allowing an unparameterized `BusinessRuleError` would widen `code` to `string` at catch time, so we force the throw side to pass the domain's literal union. `isBusinessRuleError(...)` narrows to `BusinessRuleError<string>`.
 
-Each error class declares its own `Serialized*Error` variant in the same file (`SerializedBusinessError` in domain, `SerializedNotFoundError` etc. in application) and returns that variant from `toSerialized()`. The presentation layer's `errorResponse.ts` gathers all variants and assembles the `SerializedError` discriminated union. Adding a new error type does not require touching presentation's `serializeError` (it just calls `toSerialized()` structurally). Only the `SerializedError` union and `SerializedErrorKind` need to be appended in the presentation layer.
+Each error class declares its own `Serialized*Error` variant in the same file (`SerializedBusinessError` in domain, `SerializedNotFoundError` etc. in application) and returns that variant from `toSerialized()`. The presentation layer's `serializedError.ts` gathers all variants and assembles the `SerializedError` discriminated union; `errorDisplay.ts` maps a `kind` to a message. Adding a new error type does not require touching `serializeError` (it just calls `toSerialized()` structurally). Only the `SerializedError` union and `SerializedErrorKind` need to be appended in the presentation layer.

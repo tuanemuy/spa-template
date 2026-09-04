@@ -2,7 +2,7 @@
 
 A reference template for building a **local-first SPA** — IndexedDB as the browser-side source of truth, mutations applied locally and synced out of band — on a **DDD / Hexagonal architecture** foundation.
 
-> The migration from the previous TanStack Start (RSC + server functions) template is in progress; see [`docs/architecture_spa.md`](docs/architecture_spa.md) for the decision record and phase plan. Phases 1–4 are done: the app is a Vite + TanStack Router CSR whose reads and writes go to IndexedDB, and `apps/sync-server` syncs replicas through push / pull / WebSocket. The docs that still describe the RSC design (`docs/frontend_implementation_example.md`, `docs/runtime_node.md`, `docs/test.md`) are rewritten in Phase 7.
+> The design decisions behind this shape — and the migration from the previous TanStack Start (RSC + server functions) template it replaced — are recorded in [`docs/architecture_spa.md`](docs/architecture_spa.md).
 
 The goal is to give you a worked example of:
 
@@ -29,7 +29,7 @@ packages/
    └─ src/
       ├─ domain/      # entities, value objects, port interfaces, domain events, applyEvent
       ├─ application/ # use cases, UoW, cross-cutting ports (clock / id / logger), DI containers
-      ├─ adapters/    # indexeddb (browser), libsql + node (sync server, Phase 4)
+      ├─ adapters/    # indexeddb (browser), libsql (sync server), http (SyncGateway), node
       └─ lib/         # structural primitives shared by every layer (e.g. CodedError)
 apps/
 ├─ sync-server/       # @repo/sync-server — Hono sync server (push / pull / ws, serves dist/ in production)
@@ -46,7 +46,12 @@ docs/                 # implementation pattern examples + the local-first ADR
 spec/                 # entry point for the /spec workflow
 ```
 
-For the deeper rationale, see [`CLAUDE.md`](CLAUDE.md), [`docs/architecture_spa.md`](docs/architecture_spa.md), and [`docs/backend_implementation_example.md`](docs/backend_implementation_example.md).
+For the deeper rationale, see [`CLAUDE.md`](CLAUDE.md) and [`docs/architecture_spa.md`](docs/architecture_spa.md). For the code-level patterns:
+
+- [`docs/frontend_implementation_example.md`](docs/frontend_implementation_example.md) — the browser runtime: read model, optimistic mutations, routes, commands, load path
+- [`docs/backend_implementation_example.md`](docs/backend_implementation_example.md) — domain, usecases, unit of work, outbox, adapters
+- [`docs/runtime_node.md`](docs/runtime_node.md) — running and operating the sync server
+- [`docs/test.md`](docs/test.md) — the two test layers, fakes, harnesses, and what each area pins
 
 ## Runtimes
 

@@ -1,64 +1,95 @@
 # Testing
 
-Tests are classified along two axes: **layer × purpose**. By separating a fast unit layer from an integration layer that verifies concurrent / OCC behavior against a real DB, we keep the day-to-day development loop light while continuously covering adapter pitfalls.
+Tests are classified along two axes: **layer × purpose**. A fast unit layer keeps the day-to-day loop light; an integration layer runs the same code against real storage — `fake-indexeddb` in Node for the browser adapter, per-test temp files for libSQL — so the behaviour that only appears inside a transaction is covered continuously.
+
+Both suites run from the repo root and span `packages/core`, `apps/web` and `apps/sync-server`. There is no browser runner: the browser code is DOM-free wherever it can be (`sync/`, `commands/`, `store/*.ts` logic), and the parts that are not run under jsdom via a per-file pragma.
 
 ## Test layer classification
 
 ### Unit (`pnpm test:unit`)
 
-- **Targets**: domain-layer + application-layer logic (the pure parts).
-- **Dependencies**: the only fakes kept on hand are the two under `packages/core/src/application/__tests__/fakes/`: `FakeIdGenerator` (a deterministic UUIDv7 stream) and `FakeLogger` (a recording Logger). `Clock` can simply be passed to the usecase as a freestanding `now: Date`, and repository-style fakes are intentionally absent (the judgment being that imitating transaction / OCC with an in-memory fake is no substitute for integration). We don't aim to exhaustively cover application-layer logic with fakes; behavior verification is pushed onto integration tests.
-- **Aim**: invariants of the domain layer (value object / entity / events decoding), error-code branching, and the behavior of application-layer helpers like `retry()`.
-- **Speed**: a few to a dozen-or-so milliseconds. Vitest's `--exclude '**/*.integration.test.ts'` skips integration.
-- **Naming**: `**/__tests__/<target>.test.ts` (e.g. `entity.test.ts`, `events.test.ts`, `retry.test.ts`).
+`vitest run` with `vitest.config.ts` — the Node pool, `*.integration.test.ts` excluded.
+
+- **Targets**: domain logic, pure application helpers, and every piece of the browser runtime that can run without real storage: chord parsing and the command registry, palette search, the theme store, the PWA update store, the preload plugin's tag builder, the read model's write paths, and the relay runner against fakes.
+- **Dependencies**: the two fakes under `packages/core/src/application/__tests__/fakes/` (`FakeIdGenerator`, `FakeLogger`), the tab-channel / leader-lock fakes under `apps/web/app/sync/__tests__/fakes.ts`, and `fake-indexeddb` where a test wants a real IndexedDB without being an integration test (`tabPropagation.test.ts`, `relayRunner.test.ts`). `Clock` is passed as a freestanding `now: Date`; there is no clock fake.
+- **Environment**: `node` by default. A test that needs a DOM opts in per file with `// @vitest-environment jsdom` (`TodoBoard.test.tsx`, `CommandPalette.test.tsx`, `theme.test.ts`).
+- **Speed**: milliseconds each; the whole suite is the loop you run continuously.
+- **Naming**: `**/__tests__/<target>.test.ts(x)`.
 
 ### Integration (`pnpm test:integration`)
 
-- **Targets**: the Drizzle SQLite adapter implementation, adapter × application integration, concurrent / OCC (optimistic concurrency control) scenarios, and outbox poll / dispatch behavior.
-- **Dependencies**: real SQLite through two pools. Cloudflare tests use an in-memory Miniflare D1 binding; Node tests create isolated temporary libSQL databases and close each client during teardown.
-- **Aim**: realistically verify transaction rollback, the adapter's built-in `SQLITE_BUSY` retry, `OptimisticLockFailure`, and the outbox's `claimPending` / `finalize`.
-- **Speed**: roughly 10× unit. Day to day you run `pnpm test:unit`, and run `pnpm test:integration` when you touch an adapter or before a PR.
-- **Naming**: `**/__tests__/<target>.integration.test.ts` (e.g. `todo.integration.test.ts`, `todoRepository.integration.test.ts`, `outboxRepository.integration.test.ts`).
+`pnpm db:generate && vitest run --config vitest.config.integration.ts`. The `db:generate` step is not optional: the libSQL harness refuses to start if `packages/core/src/adapters/libsql/migrations/meta/_journal.json` is missing.
+
+- **Targets** (the config's `include` is the authoritative list):
+  - `adapters/libsql/**` — repositories, the unit of work, the OCC guard, the sync store.
+  - `adapters/indexeddb/**` — the todo / outbox repositories and the unit of work, against `fake-indexeddb`.
+  - `application/**` — usecases over a real database, the relay worker, and the whole sync pipeline (`applyPushedEvent`, `applyRemoteChange`, `bootstrap`, `downlink`).
+  - `apps/sync-server/**` — the Hono app through `app.request`, plus one suite over real sockets.
+  - `apps/web/**` — the browser runtime talking to an in-process sync server.
+- **Dependencies**: real storage on both sides. libSQL tests each provision a temp file (not `:memory:` — the driver reopens its connection per transaction, and a fresh in-memory connection cannot see the previous one's schema) and delete it plus its `-wal` / `-shm` sidecars on teardown. IndexedDB tests open a uniquely named workspace database and delete it afterwards.
+- **Aim**: transaction rollback, OCC, the outbox's aggregate-level claim / quarantine semantics, and end-to-end convergence between replicas and the server.
+- **Speed**: roughly 10× unit. Run it when you touch an adapter, the sync pipeline or the server, and before a PR.
+- **Naming**: `**/__tests__/<target>.integration.test.ts`.
 
 ### Property-based (fast-check)
 
-- **Targets**: value-object invariants, entity state transitions, and edge cases that fail under random input.
-- **Dependencies**: `fast-check` (devDependency).
-- **Aim**: automatically verify properties such as "if the post-trim length is 1-140 it is always accepted", "`complete` → `reopen` returns to the original active state", and "change status is idempotent for the same input" over hundreds of samples.
-- **When to use**: boundary values (TitleEmpty / TitleTooLong), state transitions (active ⇄ completed), invariants (monotonic increase of `version`). Keep custom arbitraries to the bare minimum, and use combinations of `fc.string()` / `fc.integer()` for anything that can be written that way.
-- **Naming**: `**/__tests__/<target>.property.test.ts` (e.g. `valueObject.property.test.ts`, `entity.property.test.ts`).
+- **Targets**: value-object invariants and entity state transitions.
+- **Aim**: properties such as "a trimmed length of 1–140 is always accepted", "`complete` → `reopen` returns to the original active state", and "renaming to the same value does not bump `version`", over hundreds of samples.
+- **When to use**: boundary values, state transitions, idempotence. Prefer combinations of `fc.string()` / `fc.integer()` with `filter` over a custom arbitrary.
+- **Naming**: `**/__tests__/<target>.property.test.ts`.
+
+## Port contract suites
+
+A port whose semantics are shared by several adapters gets one suite that every adapter runs. `packages/core/src/application/ports/__tests__/outboxRepository.contract.ts` exports `describeOutboxRepositoryContract(name, makeContainer)` and is executed from both `adapters/indexeddb/__tests__/outboxRepository.integration.test.ts` and `adapters/libsql/__tests__/outboxRepository.integration.test.ts`.
+
+What it pins is exactly the part of the outbox that is a contract rather than an implementation detail: an aggregate whose head row is backing off is held back, an aggregate is never split across batches, `limit` is interpreted per aggregate, a quarantine cascades to the aggregate's later rows, `requeueQuarantined` re-dispatches in insertion order with a fresh budget, and a released (`unreachable`) row keeps its attempts and is claimable right away.
+
+Add a new adapter for an existing port → run the existing contract suite against it. Change what the port means → change the contract suite, and both adapters have to follow.
 
 ## Fake policy
 
-Currently the following two are the only fakes kept under `packages/core/src/application/__tests__/fakes/`:
+Kept:
 
-- **`FakeIdGenerator`** — returns deterministic ids by embedding a counter into a UUIDv7 template. The output is shaped to pass the adapter-side rehydration validation (`IdGenerator.validate`), so it won't fail format checks even in round-trip tests through storage. The starting number can be fixed via `seed`, and the prefix is set to `f0...` so that generated ids sort after the test's outbox rows (they come after the test-fixed `01950000-...` series when sorting by `(createdAt, id)`).
-- **`FakeLogger`** — merely records each `info` / `warn` / `error` call into an `entries` array. Use `byLevel("error")` to extract them and assert on the observability behavior of the relay worker / usecase.
+- **`FakeIdGenerator`** — deterministic ids from a UUIDv7 template. The output passes the adapters' rehydration validation (`IdGenerator.validate`), so round trips through storage do not fail on format. `seed` fixes the starting number, and the `f0…` prefix sorts generated ids after the test-fixed `01950000-…` series.
+- **`FakeLogger`** — records `info` / `warn` / `error` into `entries`; `byLevel("error")` is how the relay worker's and usecases' observability is asserted.
+- **`createFakeTabBus` / `createFakeLockManager`** (`apps/web/app/sync/__tests__/fakes.ts`) — an in-memory `BroadcastChannel` (delivery to *other* endpoints only, on a microtask, with a log of everything posted) and a queued exclusive lock with Web Locks semantics (FIFO grants, release hands to the next waiter, abort before the grant rejects). Together they let two whole runtimes talk to each other in one Node process.
+- **`createInProcessSyncGateway`** (`apps/sync-server/src/testing/`) — a `SyncGateway` wired straight into a real sync app: HTTP through `app.request`, the subscription straight through the change hub, and a `reachable()` switch that simulates the network going away.
 
-Fakes for repositories, the UoW, and the Clock are intentionally not kept.
+Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-memory repository cannot reproduce transactions, aborts or OCC, so application-logic verification is pushed onto integration instead; `Clock` is a `() => Date`, so a test just passes `new Date(0)`.
 
-- Even if you fake repositories / the UoW in-memory, you can't reproduce the essential adapter-derived behaviors like transactions, `SQLITE_BUSY` retry, or `OptimisticLockFailure`. Logic tests for application services are better done at the integration layer (real SQLite), where they cover actual harm.
-- `Clock` is just a `() => Date`, so it's enough to construct a constant like `new Date(0)` within a test and pass it to the usecase / domain. There's no need to fake it as a port object.
+## Harnesses
 
-## Real DB test (integration) policy
+| harness | gives you |
+| --- | --- |
+| `adapters/libsql/__tests__/helpers.ts` → `createTestContainer()` | a migrated temp-file libSQL database plus the UoW / outbox / idempotency implementations, and `close()` that deletes the files |
+| `adapters/indexeddb/__tests__/helpers.ts` → `createTestContainer()` / `setupTestContainer()` | a `BrowserContainer` over a uniquely named `fake-indexeddb` database, plus `readTodoRows` / `readOutboxRows` for raw-row assertions |
+| `application/__tests__/helpers.ts` → `setupTestContainer()` | request- and worker-scoped deps over the libSQL harness, per test. Deliberately fatter than any production container |
+| `apps/sync-server/src/testing/testServer.ts` → `createTestSyncServer()` | a real sync app over a temp libSQL file, WebSocket route stubbed to 404 (tests that need a socket start `serve` themselves) |
+| `apps/web/app/store/runtime.ts` → `bootstrapRuntime(options)` | a whole browser runtime with the gateway, lock, channel and visibility injected — the entry point for two-tab and round-trip tests |
 
-- `pnpm test:integration:cf` runs D1/application/Cloudflare-worker tests against a **Workers isolate + Miniflare D1 binding** via `vitest-pool-workers`. `vitest.config.integration.ts` handles the pool configuration, and `packages/core/src/adapters/d1/__tests__/setup.ts` handles applying migrations and the `beforeEach` TRUNCATE.
-- `pnpm test:integration:node` runs libSQL adapter and Node worker-runner tests through `vitest.config.integration.node.ts`; each test owns an isolated temporary database.
-- `setupTestContainer()` (`packages/core/src/application/__tests__/helpers.ts`) returns a production-equivalent, D1-backed container from `env.DB`. Cross-test state cleanup is handled by the global setup, so the helper is just a factory + getter.
-- File names are `*.integration.test.ts`. The Node pool's `vitest.config.ts` excludes this pattern and runs only unit tests.
-- When writing tests that are conscious of concurrent / OCC, use patterns such as firing `run` simultaneously with `Promise.all` and observing `OptimisticLockFailure`. In D1's deferred-batch UoW, a race branches such that one side hits a CHECK violation on `_occ_guard` and the other gets an empty batch, so keep assertions loose enough to pass under either failure shape for stability.
+## What each area pins
 
-## Property-based policy
-
-- fast-check is adopted mainly to verify **boundary values + invariants**.
-- It's useful for property checks such as each domain value-object factory, entity state transitions (`complete` → `reopen` returns to the active state, the idempotency where repeating `rename` with the same value doesn't increment version, etc.), and the idempotency of set-style usecases.
-- Before writing a custom arbitrary, consider whether existing `fc.string()` / `fc.integer()` plus `filter` suffice. Don't make the domain overly dependent on fast-check.
+| area | file | pins |
+| --- | --- | --- |
+| conflict semantics | `domain/todo/__tests__/applyEvent.test.ts` | set semantics, `noop` / `missing`, tombstone absorption, different fields commute |
+| outbox contract | `application/ports/__tests__/outboxRepository.contract.ts` | see above; run from both adapters |
+| unit of work | `adapters/*/__tests__/unitOfWork.integration.test.ts` | a throw aborts, leaving nothing in `todos` or `outbox`; outbox `seq` is insertion order |
+| relay | `application/workers/__tests__/eventRelayWorker.integration.test.ts` | claim / finalize, the four `EventDispatchOutcome`s, `onFinalized` |
+| server apply | `application/sync/__tests__/applyPushedEvent*.test.ts` | commutativity, LWW, delete precedence, same-batch ordering, `ConflictError` → `retryable` |
+| replica apply | `application/sync/__tests__/applyRemoteChange.integration.test.ts` | `seq < syncSeq` ignored, an echo leaves pending intact, a rollback does not advance the cursor |
+| catch-up | `application/sync/__tests__/{bootstrap,downlink}.integration.test.ts` | offline first start, `410` → re-bootstrap with the outbox preserved, subscribe-then-pull loses nothing |
+| server HTTP | `apps/sync-server/src/__tests__/` | subscriber registration vs. commit races, `426`, static cache headers, real sockets |
+| tab coordination | `apps/web/app/{store,sync}/__tests__/` | two-tab propagation, leadership handoff, halting on `401` / `426`, logout refusal |
+| round trip | `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts` | two browsers converging, quarantine and rollback, syncing after being offline |
+| keyboard / palette | `apps/web/app/{commands,components}/__tests__/` | chord matching and priority, suppression while typing, context-dependent palette entries |
+| load path | `apps/web/app/store/__tests__/theme.test.ts`, `apps/web/vite/__tests__/preload.test.ts` | the inline `index.html` script agrees with `store/theme.tsx`; preload tags cover every unreferenced chunk |
 
 ## Timeout / flakiness
 
-- The configs currently use Vitest's default timeouts. Unit tests finish in a few hundred milliseconds; if an integration test needs a longer ceiling, set it in the runtime-specific integration config rather than slowing the unit suite.
-- If the backoff of the adapter's built-in transient retry stacks up, a single test can consume several seconds. When you sense flakiness, before fixing the clock with per-test `test.extend` / `vi.useFakeTimers`, first check the adapter's retry settings.
-- When a test with no retries (a simple CRUD success path, etc.) times out, a `SQLITE_BUSY` is often lurking. Check whether it reproduces on the integration side.
+- The configs use Vitest's default timeouts. If an integration test needs a longer ceiling, set it in the integration config rather than slowing the unit suite.
+- A test with no retries that times out often has a `SQLITE_BUSY` underneath. Check whether it reproduces on the integration side before reaching for fake timers.
+- Tests over the relay runner or the downlink wait on state, not on time: use the `waitFor` helper in `apps/web/app/sync/__tests__/fakes.ts` and pass a short `pollIntervalMs` rather than sleeping.
+- jsdom does not implement everything a component reaches for. `CommandPalette.test.tsx` stubs `ResizeObserver` and `Element.prototype.scrollIntoView` for cmdk; copy that setup when adding a suite that renders the palette.
 
 ## Commands
 
@@ -67,13 +98,14 @@ Fakes for repositories, the UoW, and the Clock are intentionally not kept.
 | All | `pnpm test` |
 | Unit only | `pnpm test:unit` |
 | Integration only | `pnpm test:integration` |
-| Todo application unit tests | `pnpm exec vitest run packages/core/src/application/todo` |
-| Todo domain unit tests | `pnpm exec vitest run packages/core/src/domain/todo` |
+| One file | `pnpm exec vitest run <path>` (add `--config vitest.config.integration.ts` for an integration file) |
+| One directory | `pnpm exec vitest run packages/core/src/domain/todo` |
 
 ## Coverage
 
 Coverage numbers are not enforced. Rules of thumb:
 
-- **Domain**: aim for ~100%. Logic is local and easy to fully cover, and a missing test translates directly into a broken invariant.
-- **Application + Adapter (integration)**: per "representative path". Provide at least one for each route, such as OCC success / OCC failure, same-tx placement of the outbox, per-row isolation of relay-worker decode failures, and the race of a concurrent delete. For usecase orchestration coverage, prioritize confirming it "ran on a real DB" via integration over exhaustive coverage with fakes.
-- **Frontend**: the bare minimum. The server function's wire-type boundary and UI logic are broadly covered by the behavior of Conform / Zod and `useActionState` / `useOptimistic`.
+- **Domain**: aim for ~100%. The logic is local, easy to cover, and a gap is a broken invariant.
+- **Application + adapters (integration)**: one representative path per route — OCC success / failure, the outbox written in the same transaction, per-row isolation of a decode failure, a concurrent delete. Prefer "it ran against real storage" over exhaustive coverage with fakes.
+- **Sync**: cover convergence properties, not endpoints. Commutativity, LWW, delete precedence, idempotent echoes and catch-up gaps are the things that break silently.
+- **Frontend**: cover what the DOM cannot show you — subscription granularity (a toggle re-renders one row), the read model's reconciliation, keyboard matching. Visual details are not worth a test.

@@ -4,10 +4,10 @@ import { Skeleton } from "@/components/ui/Skeleton";
  * Generic, route-level navigation pending UI.
  *
  * Wired as the router's `defaultPendingComponent`: shown while a route whose
- * loader genuinely blocks resolves (past `defaultPendingMs`). Routes that
- * stream their own content via `<Suspense>` (e.g. `/todo`) settle their loader
- * instantly and never trigger this — they rely on a per-fragment skeleton
- * instead.
+ * loader genuinely blocks resolves (past `defaultPendingMs`). Routes that read
+ * the local store have no loader at all (e.g. `/todo`) and settle instantly, so
+ * they never trigger this — their loading state is the collection's own
+ * hydration, covered by a per-region skeleton.
  *
  * `role="status"` + `aria-live="polite"` + the sr-only label give one polite
  * announcement for the whole region; the bars are `aria-hidden` via `Skeleton`.
