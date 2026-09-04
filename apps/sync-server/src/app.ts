@@ -146,6 +146,18 @@ export function createSyncApp(deps: SyncAppDeps): Hono {
 
   if (deps.staticRoot !== undefined) {
     const root = deps.staticRoot;
+    // Hashed chunks are immutable; everything else (`index.html`, the
+    // worker, the manifest) must be revalidated so a deploy is picked up
+    // on the next navigation and the worker's own update check.
+    app.use("*", async (c, next) => {
+      await next();
+      c.res.headers.set(
+        "Cache-Control",
+        c.req.path.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache",
+      );
+    });
     app.use("*", serveStatic({ root }));
     app.get("*", serveStatic({ root, path: "index.html" }));
   }

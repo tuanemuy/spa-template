@@ -1,13 +1,24 @@
+import { registerSW } from "virtual:pwa-register";
 import { createHttpSyncGateway } from "@repo/core/adapters/http/syncGateway";
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { AppUpdateProvider } from "./pwa/context";
+import { createAppUpdateStore } from "./pwa/updateStore";
 import { createRouter } from "./router";
 import { RuntimeProvider } from "./store/context";
 import { bootstrapRuntime } from "./store/runtime";
 import "./styles/index.css";
 
 async function main(): Promise<void> {
+  // Registered before the database opens so the precache starts filling
+  // while IndexedDB is still busy. A no-op in development.
+  const update = createAppUpdateStore({
+    register: registerSW,
+    reloadPage: () => window.location.reload(),
+    onError: (error) => console.warn("[sw] registration failed", error),
+  });
+
   const runtime = await bootstrapRuntime({
     // Same origin: Vite proxies `/sync` in development, the sync server
     // serves `dist/` in production.
@@ -33,11 +44,14 @@ async function main(): Promise<void> {
     throw new Error("#root not found");
   }
 
+  // The first render replaces the boot skeleton `index.html` ships.
   createRoot(rootElement).render(
     <StrictMode>
-      <RuntimeProvider value={runtime}>
-        <RouterProvider router={createRouter()} />
-      </RuntimeProvider>
+      <AppUpdateProvider store={update}>
+        <RuntimeProvider value={runtime}>
+          <RouterProvider router={createRouter()} />
+        </RuntimeProvider>
+      </AppUpdateProvider>
     </StrictMode>,
   );
 }

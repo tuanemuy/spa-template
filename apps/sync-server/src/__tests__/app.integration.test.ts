@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { FakeIdGenerator } from "@repo/core/application/__tests__/fakes/fakeIdGenerator";
 import type { SyncChange } from "@repo/core/application/sync/change";
 import {
@@ -132,5 +135,41 @@ describe("sync app", () => {
   it("404s unknown sync paths and does not fall through to static", async () => {
     const response = await server.app.request("/sync/nope", { headers });
     expect(response.status).toBe(404);
+  });
+});
+
+describe("static serving", () => {
+  let server: TestSyncServer;
+  let root: string;
+  beforeEach(async () => {
+    root = mkdtempSync(path.join(os.tmpdir(), "sync-static-"));
+    mkdirSync(path.join(root, "assets"));
+    writeFileSync(path.join(root, "index.html"), "<!doctype html>shell");
+    writeFileSync(path.join(root, "sw.js"), "// worker");
+    writeFileSync(path.join(root, "assets", "index-abc123.js"), "// chunk");
+    server = await createTestSyncServer({ staticRoot: root });
+  });
+  afterEach(() => {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("marks hashed assets immutable", async () => {
+    const response = await server.app.request("/assets/index-abc123.js");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+  });
+
+  it("revalidates the shell, the worker and client-side routes", async () => {
+    for (const url of ["/", "/sw.js", "/todo/about"]) {
+      const response = await server.app.request(url);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-cache");
+    }
+    expect(await (await server.app.request("/todo/about")).text()).toBe(
+      "<!doctype html>shell",
+    );
   });
 });

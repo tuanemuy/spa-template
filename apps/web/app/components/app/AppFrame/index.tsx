@@ -1,26 +1,39 @@
 import { useNavigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { CommandProvider, useCommands } from "@/commands/context";
+import { UpdatePrompt } from "@/components/app/UpdatePrompt";
 import { CommandPalette } from "@/components/palette/CommandPalette";
 import { PaletteProvider } from "@/components/palette/context";
 import { useRuntime } from "@/store/context";
+import {
+  THEME_PREFERENCES,
+  type ThemePreference,
+  ThemeProvider,
+  useTheme,
+  useThemeStore,
+} from "@/store/theme";
 import { TodoListUiProvider, useTodoListUi } from "@/store/todoListUi";
 
 /**
  * Everything that is the same on every route: the command registry and
- * its keyboard listener, the todo-list UI state (selection survives
- * navigation), the global navigation chords, and the palette.
+ * its keyboard listener, the theme, the todo-list UI state (selection
+ * survives navigation), the global navigation chords, the update prompt
+ * and the palette.
  */
 export function AppFrame({ children }: { children: ReactNode }) {
   return (
     <CommandProvider>
-      <TodoListUiProvider>
-        <PaletteProvider>
-          <GlobalCommands />
-          {children}
-          <AppCommandPalette />
-        </PaletteProvider>
-      </TodoListUiProvider>
+      <ThemeProvider>
+        <TodoListUiProvider>
+          <PaletteProvider>
+            <GlobalCommands />
+            <ThemeCommands />
+            <UpdatePrompt />
+            {children}
+            <AppCommandPalette />
+          </PaletteProvider>
+        </TodoListUiProvider>
+      </ThemeProvider>
     </CommandProvider>
   );
 }
@@ -51,6 +64,30 @@ function GlobalCommands() {
       run: () => void navigate({ to: "/todo/about" }),
     },
   ]);
+  return null;
+}
+
+const THEME_LABEL: Record<ThemePreference, string> = {
+  light: "ライト",
+  dark: "ダーク",
+  system: "システムに合わせる",
+};
+
+// Palette-only: the current choice is marked so the list doubles as
+// the indicator.
+function ThemeCommands() {
+  const store = useThemeStore();
+  const { preference } = useTheme();
+  useCommands(
+    THEME_PREFERENCES.map((candidate) => ({
+      id: `theme.${candidate}`,
+      label: `テーマ: ${THEME_LABEL[candidate]}${
+        candidate === preference ? "（現在）" : ""
+      }`,
+      group: "表示",
+      run: () => store.set(candidate),
+    })),
+  );
   return null;
 }
 

@@ -3,11 +3,100 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#fcfcfc" />
     <title>spa-template</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <!--
+      Theme before first paint. Runs before any stylesheet or chunk has
+      arrived, so the shell below is already in the right palette. The
+      storage key and values mirror `app/store/theme.tsx`; a test runs
+      this script against that module to keep them from drifting.
+    -->
+    <script>
+      (() => {
+        var theme = null;
+        try {
+          theme = localStorage.getItem("spa-template:theme");
+        } catch (_) {}
+        if (theme !== "light" && theme !== "dark") {
+          theme =
+            typeof matchMedia === "function" &&
+            matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        }
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+    <!--
+      App shell for the gap between first paint and React's first render:
+      opening IndexedDB and, on a first start, pulling the snapshot. Only
+      what the shell needs is duplicated here; `app/styles/tokens.css`
+      stays the source of truth for the palette.
+    -->
+    <style>
+      :root {
+        color-scheme: light;
+        --shell-bg: oklch(0.99 0 0);
+        --shell-fg: oklch(0.18 0 0);
+        --shell-line: oklch(0.93 0 0);
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --shell-bg: oklch(0.2 0 0);
+        --shell-fg: oklch(0.93 0 0);
+        --shell-line: oklch(0.3 0 0);
+      }
+      html {
+        background: var(--shell-bg);
+        color: var(--shell-fg);
+      }
+      body {
+        margin: 0;
+        font-family: "Inter", "Noto Sans JP", system-ui, sans-serif;
+      }
+      .boot {
+        display: grid;
+        gap: 1rem;
+        padding: 1rem;
+      }
+      .boot-bar,
+      .boot-line {
+        border-radius: 0.25rem;
+        background: var(--shell-line);
+      }
+      .boot-bar {
+        height: 2rem;
+      }
+      .boot-line {
+        height: 1rem;
+        max-width: 24rem;
+        animation: boot-pulse 0.8s ease-in-out infinite alternate;
+      }
+      @keyframes boot-pulse {
+        from {
+          opacity: 0.5;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-line {
+          animation: none;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot" aria-hidden="true">
+        <div class="boot-bar"></div>
+        <div class="boot-line"></div>
+        <div class="boot-line" style="width: 70%"></div>
+        <div class="boot-line" style="width: 85%"></div>
+      </div>
+    </div>
     <script type="module" src="/app/main.tsx"></script>
   </body>
 </html>

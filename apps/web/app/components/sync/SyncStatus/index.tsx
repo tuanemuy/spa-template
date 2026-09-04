@@ -1,3 +1,4 @@
+import { useAppUpdate } from "@/pwa/context";
 import { useRuntime } from "@/store/context";
 import type { SyncState } from "@/sync/ports";
 import { useSyncStatus } from "@/sync/useSyncStatus";
@@ -15,6 +16,7 @@ const STATE_LABEL: Record<SyncState, string> = {
  */
 export function SyncStatus() {
   const { sync } = useRuntime();
+  const update = useAppUpdate();
   const status = useSyncStatus(sync.status);
 
   return (
@@ -23,8 +25,11 @@ export function SyncStatus() {
       {status.pending > 0 ? <span> · 未同期 {status.pending} 件</span> : null}
       {status.leader ? <span> · このタブが同期を担当</span> : null}
       {status.state === "outdated" ? (
-        <button type="button" onClick={() => window.location.reload()}>
-          再読み込み
+        // `426` means this build is behind the server: fetch the new
+        // worker and reload into it (a plain reload would serve the
+        // precached, still-outdated shell).
+        <button type="button" onClick={() => void update.reload()}>
+          更新して再読み込み
         </button>
       ) : null}
     </div>

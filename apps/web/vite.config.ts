@@ -2,6 +2,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { VitePWA } from "vite-plugin-pwa";
+import { preloadPlugin } from "./vite/preload.ts";
 
 // The sync server (`apps/sync-server`) listens on 3001 in development;
 // proxying `/sync` keeps the SPA and its API on one origin, as they are
@@ -23,7 +25,46 @@ export default defineConfig({
     }),
     viteReact(),
     tailwindcss(),
+    preloadPlugin(),
+    VitePWA({
+      // The app registers the worker itself (`app/main.tsx`) so the
+      // update prompt and the `426` handling share one store.
+      injectRegister: false,
+      registerType: "prompt",
+      manifest: {
+        name: "spa-template",
+        short_name: "spa-template",
+        lang: "ja",
+        start_url: "/",
+        display: "standalone",
+        background_color: "#fcfcfc",
+        theme_color: "#fcfcfc",
+        icons: [
+          { src: "/icon.svg", sizes: "any", type: "image/svg+xml" },
+          {
+            src: "/icon.svg",
+            sizes: "any",
+            type: "image/svg+xml",
+            purpose: "maskable",
+          },
+        ],
+      },
+      workbox: {
+        // Everything the shell needs is precached at install; there is no
+        // runtime caching, so `/sync` never meets the worker's cache.
+        globPatterns: ["**/*.{js,css,html,svg,woff2,webmanifest}"],
+        navigateFallback: "/index.html",
+        navigateFallbackDenylist: [/^\/sync(\/|$)/],
+        cleanupOutdatedCaches: true,
+      },
+    }),
   ],
+  build: {
+    // Modern browsers only: no ES5 transpilation, no polyfills. Browsers
+    // without `modulepreload` (Safari < 17.2) simply skip the hints.
+    target: "baseline-widely-available",
+    modulePreload: { polyfill: false },
+  },
   server: {
     port: 3000,
     host: true,
