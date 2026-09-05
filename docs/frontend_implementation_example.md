@@ -77,7 +77,7 @@ apps/web/
 
 ## Startup
 
-`main.tsx` is deliberately short: register the service worker (so the precache fills while IndexedDB opens), boot the runtime, wire the two window events the runner needs, render.
+`main.tsx` registers the service worker (so the precache fills while IndexedDB opens), boots the runtime, wires the two window events the runner needs, and renders.
 
 ```tsx
 const update = createAppUpdateStore({ register: registerSW, reloadPage: () => window.location.reload() });
@@ -134,7 +134,7 @@ createRoot(document.getElementById("root")!).render(
 | `refresh(ids)` | a `changed` message (another tab, or the server) | re-read these ids from IndexedDB and reconcile |
 | `reload()` | a `resync` message (after a bootstrap) | re-hydrate everything |
 
-Two details worth copying:
+Two rules:
 
 - `confirm` / `confirmDeleted` commit with `{ immediate: true }`. A sync commit normally queues behind in-flight persisting transactions, but these writes *are* the result of one of them and must land before its `mutationFn` returns — otherwise the row flickers back to its pre-mutation value.
 - Every write uses `{ type: "update" }` (an upsert), including hydration. A row confirmed while `findAll()` was still in flight is merged rather than rejected as a duplicate insert. Symmetrically, `delete` on an absent key is a no-op, so "tombstoned" and "never reached this tab" need no distinction at the call site.
@@ -342,7 +342,7 @@ Every tab subscribes to the `TabChannel` and queues for the `LeaderLock`; only t
 | `handoff` | a tab that just became visible | a hidden leader releases the lock after its tick |
 | `resync` | the leader, after a bootstrap | re-hydrate everything (`todos.reload`) |
 
-The runner's loop is worth reading once (`sync/relayRunner.ts`): acquire the lock → tick (`processOutboxEvents` → `SyncGateway.push` → `finalize`; connect the downlink or catch up; prune on a slow timer; publish status) → wait for a kick or the poll interval. `unauthorized` / `forbidden` / `outdated` halt the loop and release the lock; the next tab to take it hits the same wall on its first push, so a stale build cannot keep hammering the server.
+The runner's loop (`sync/relayRunner.ts`): acquire the lock → tick (`processOutboxEvents` → `SyncGateway.push` → `finalize`; connect the downlink or catch up; prune on a slow timer; publish status) → wait for a kick or the poll interval. `unauthorized` / `forbidden` / `outdated` halt the loop and release the lock; the next tab to take it hits the same wall on its first push, so a stale build cannot keep hammering the server.
 
 ### Surfacing sync in the UI
 

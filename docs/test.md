@@ -40,7 +40,7 @@ Both suites run from the repo root and span `packages/core`, `apps/web` and `app
 
 ## Port contract suites
 
-A port whose semantics are a contract rather than an implementation detail gets one suite that every adapter runs. `packages/core/src/application/ports/__tests__/outboxRepository.contract.ts` exports `describeOutboxRepositoryContract(name, makeContainer)`; today the IndexedDB adapter is its only implementation and runs it from `adapters/indexeddb/__tests__/outboxRepository.integration.test.ts`.
+A port whose semantics are a contract rather than an implementation detail gets one suite that every adapter runs. `packages/core/src/application/ports/__tests__/outboxRepository.contract.ts` exports `describeOutboxRepositoryContract(name, makeContainer)`; the IndexedDB adapter is its only implementation and runs it from `adapters/indexeddb/__tests__/outboxRepository.integration.test.ts`.
 
 What it pins is exactly the part of the outbox that is a contract rather than an implementation detail: an aggregate whose head row is backing off is held back, an aggregate is never split across batches, `limit` is interpreted per aggregate, a quarantine cascades to the aggregate's later rows, `requeueQuarantined` re-dispatches in insertion order with a fresh budget, and a released (`unreachable`) row keeps its attempts and is claimable right away.
 
@@ -55,7 +55,7 @@ Kept:
 - **`createFakeTabBus` / `createFakeLockManager`** (`apps/web/app/sync/__tests__/fakes.ts`) — an in-memory `BroadcastChannel` (delivery to *other* endpoints only, on a microtask, with a log of everything posted) and a queued exclusive lock with Web Locks semantics (FIFO grants, release hands to the next waiter, abort before the grant rejects). Together they let two whole runtimes talk to each other in one Node process.
 - **`createInProcessSyncGateway`** (`apps/sync-server/src/testing/`) — a `SyncGateway` wired straight into a real sync app: HTTP through `app.request`, the subscription straight through the change hub, and a `reachable()` switch that simulates the network going away.
 
-Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-memory repository cannot reproduce transactions, aborts or OCC, so application-logic verification is pushed onto integration instead; `Clock` is a `() => Date`, so a test just passes `new Date(0)`.
+Absent: repository / unit-of-work fakes and a `Clock` fake. An in-memory repository cannot reproduce transactions, aborts or OCC, so application-logic verification is pushed onto integration instead; `Clock` is a `() => Date`, so a test just passes `new Date(0)`.
 
 ## Harnesses
 
@@ -85,7 +85,7 @@ Deliberately absent: repository / unit-of-work fakes and a `Clock` fake. An in-m
 | server HTTP | `apps/sync-server/src/__tests__/` | subscriber registration vs. commit races, `426` / `400` / `401` / `403`, `X-Sync-User` on every answer, pull and hub partitioned by workspace, static cache headers, real sockets with and without identity, a socket closed once membership is revoked, a session of another user refused over HTTP and never `ready` on the socket |
 | gateway | `adapters/http/__tests__/syncGateway.test.ts` | status → outcome mapping, `400` → retryable, an answer or `ready` for another user → `unauthorized` |
 | tab coordination | `apps/web/app/{store,sync}/__tests__/` | two-tab propagation, leadership handoff, halting on `401` / `426`, logout refusal, logout sweeping every workspace database of the user |
-| round trip | `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts` | two browsers converging, quarantine and rollback, syncing after being offline |
+| round trip | `apps/web/app/store/__tests__/syncRoundTrip.integration.test.ts` | two browsers converging, quarantine and rollback, syncing after being offline. The business rejection is simulated at the gateway with the server's real `findChange`: the server shares the domain, so an event a usecase accepted cannot be `rejected(business)` |
 | keyboard / palette | `apps/web/app/{commands,components}/__tests__/` | chord matching and priority, suppression while typing, context-dependent palette entries |
 | load path | `apps/web/app/store/__tests__/theme.test.ts`, `apps/web/vite/__tests__/preload.test.ts` | the inline `index.html` script agrees with `store/theme.tsx`; preload tags cover every unreferenced chunk |
 

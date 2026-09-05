@@ -108,7 +108,7 @@ pnpm test:unit                   # Vitest (unit)
 pnpm test:integration            # IndexedDB (fake-indexeddb) + libSQL adapters + sync server + browser round trip
 ```
 
-Recommended routine after changes:
+After changes:
 
 ```bash
 pnpm typecheck && pnpm lint:fix && pnpm format

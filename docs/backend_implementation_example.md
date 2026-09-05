@@ -1,6 +1,6 @@
 # Backend Implementation Guide
 
-The Todo domain implementation is the canonical example. When adding a new domain, just follow the same structure.
+The Todo domain implementation is the canonical example. A new domain follows the same structure.
 
 > For principles and abstract concepts, see `CLAUDE.md`. This document is a collection of copy-and-adapt patterns for "how to actually write the code".
 
@@ -96,7 +96,7 @@ Key points:
 - the factory is the only creation path
 - invalid values throw `BusinessRuleError` (the Result type is not used)
 - **do not add `generate()`**. id generation goes through the `IdGenerator` port in the application layer
-- domain treats the id as an "opaque non-empty string". The format (UUIDv7 / ULID / KSUID, etc.) is the responsibility of the `IdGenerator` implementation, and the storage adapter re-validates it with `IdGenerator.validate(id)` at rehydration time. Putting generation and validation behind the same port means that when you swap the generator, the validator switches over in pair automatically, letting you swap the format without touching the VO
+- domain treats the id as an "opaque non-empty string". The format (UUIDv7 / ULID / KSUID, etc.) is the responsibility of the `IdGenerator` implementation, and the storage adapter re-validates it with `IdGenerator.validate(id)` at rehydration time. Generation and validation sit behind the same port, so swapping the generator swaps the validator with it and the VO stays untouched
 
 ### Entity
 
@@ -219,7 +219,7 @@ Key points:
 
 ### Repository Port
 
-The base contract including OCC is already consolidated in `TransactionalRepository<TEntity, TId, TDeleted>` (`packages/core/src/domain/common/transactionalRepository.ts`). Each aggregate's port extends it and only adds the read-only queries a usecase needs:
+The base contract including OCC is `TransactionalRepository<TEntity, TId, TDeleted>` (`packages/core/src/domain/common/transactionalRepository.ts`). Each aggregate's port extends it and only adds the read-only queries a usecase needs:
 
 ```ts
 export interface FooRepository
@@ -242,7 +242,7 @@ type Versioned<T> = { readonly entity: T; readonly expectedVersion: ExpectedVers
 type ExpectedVersion<T> = number & { readonly [brand]: T };  // phantom T
 ```
 
-Bind `TId` to the branded `FooId`, not the raw `string` default. The lookup key is then a value object: the usecase constructs it via `FooId.create(input.id)` at its boundary — before the lookup — so the id-format invariant is checked in one place and is no longer duplicated against the transport-layer schema. Binding `TId` also makes a foreign id (a `BarId` passed to a `Foo` repository) a type error.
+Bind `TId` to the branded `FooId`, not the raw `string` default. The lookup key is then a value object: the usecase constructs it via `FooId.create(input.id)` at its boundary — before the lookup — so the id-format invariant is checked in one place. Binding `TId` also makes a foreign id (a `BarId` passed to a `Foo` repository) a type error.
 
 `TDeleted` is what `delete` takes. It defaults to the id, i.e. physical removal. An aggregate whose deletion is a state the domain produces binds it to that state (`FooTombstone`), so the adapter writes the domain's successor state instead of inventing a timestamp of its own.
 
@@ -254,7 +254,7 @@ OCC is enforced at the type level with the `ExpectedVersion<Foo>` token:
 - read-only queries a usecase needs (`findAll`) are defined separately on the concrete port
 - reads that are **not** part of a usecase — what the presentation read model hydrates and re-reads from — get their own port instead (`application/ports/todoReader.ts`). Keeping them off this interface is what prevents a read without declared write intent: every `findById` here hands back an OCC token
 
-Thanks to the phantom `T`, `ExpectedVersion<Foo>` and `ExpectedVersion<Bar>` are type-incompatible → **mixing up tokens between aggregates is a type error**. This severs the implicit connection of "the domain function bumps the version → the adapter recomputes `entity.version - 1`", giving a contract where the version observed at read time is carried straight through to the write.
+Thanks to the phantom `T`, `ExpectedVersion<Foo>` and `ExpectedVersion<Bar>` are type-incompatible → **mixing up tokens between aggregates is a type error**. The version observed at read time is carried straight through to the write; the adapter never recomputes it from `entity.version`.
 
 When adding a new domain:
 
@@ -329,7 +329,7 @@ Key points:
 - ride the Outbox pattern with `collectEvents` (flushed in the same tx)
 - the return value is a DTO (projected by a helper in `view.ts`). Type its fields as primitives, never branded VOs — brands widen to their primitive for free, so projection stays cast-free; the inbound direction is the VO `create()` above, also not a cast
 
-There is intentionally no generic utility for OCC retry. `ConflictError` propagates straight to the caller, and only the usecases that need it build their own retry individually.
+There is no generic utility for OCC retry. `ConflictError` propagates straight to the caller, and only the usecases that need it build their own retry individually.
 
 ### Container Wiring
 
@@ -338,7 +338,7 @@ Containers are defined **one per scope**, as intersections over `SharedDeps` (`c
 ```ts
 export type SharedDeps = Readonly<{ clock: Clock; idGenerator: IdGenerator; logger: Logger }>;
 
-// Mutation path. Deliberately without `outboxRepository`: a usecase enqueues
+// Mutation path. Without `outboxRepository`: a usecase enqueues
 // events through the UoW's `collectEvents`, never through the repository.
 export type RequestContainer = SharedDeps & Readonly<{ unitOfWorkProvider: UnitOfWorkProvider }>;
 
@@ -439,10 +439,10 @@ One tick is claim → decode → dispatch → finalize, and everything between t
 
 ### Delivery contract (pitfalls the consumer implementation must guard against)
 
-As stated in the CLAUDE.md key concepts, the Outbox operates with **at-least-once delivery**, and rows are **ordered by insertion and scheduled per aggregate**. Write the consumer on that premise. The "why" of the principle is in CLAUDE.md; here we expand on "what the implementation must guard against".
+The Outbox operates with **at-least-once delivery**, and rows are **ordered by insertion and scheduled per aggregate** (CLAUDE.md, key concepts). Write the consumer on that premise. This section lists what the implementation must guard against.
 
 - **At-least-once (the same event arrives two or more times)** — the relay worker operates in the order "dispatch succeeds → update the outbox row's `processed_at`". If dispatch goes through but the process dies just before the update, the same event is re-dispatched in the next round. Write the consumer so that **processing the same event N times produces the same result**, either via `event.id`-based dedupe (a processed-id table / unique index) or a natural-key upsert. Code that assumes "trigger a side effect exactly once" (the "fire-and-forget" of external sends, billing, notifications) will duplicate the moment at-most-once breaks.
-  - The sync server is the worked example: `applyPushedEvent` checks `processed_events` and records the event id inside the same transaction that applies the event, so a redelivered event is a `noop` and the stamp can never outlive a rolled-back apply. A consumer of your own should keep the same shape — stamp and side effect in one transaction.
+  - The sync server is the worked example: `applyPushedEvent` checks `processed_events` and records the event id inside the same transaction that applies the event, so a redelivered event is a `noop` and the stamp can never outlive a rolled-back apply. A consumer keeps the same shape — stamp and side effect in one transaction.
 - **Ordering, and its limits** — within one aggregate, order holds: rows are claimed in insertion order, an aggregate's rows are claimed together and never split across batches, and a head row that is backing off holds back everything behind it. So a consumer may rely on `foo.created` arriving before `foo.renamed` *for the same aggregate* — which is exactly what lets the sync server treat "no aggregate yet" as `retryable` rather than an error. Across aggregates there is no ordering at all; never write logic that assumes two aggregates' events interleave in a particular way. Even within an aggregate, at-least-once means a redelivery can revisit an earlier event, so the handler still has to be idempotent.
 - **Quarantine (isolating poison rows)** — a row whose `attempts` reaches `maxAttempts` (default 5) gets `failed_at` set, and the quarantine **cascades to the aggregate's remaining unprocessed rows** — holding back the later events of a change that could not be applied is the whole point of ordering per aggregate. A partial index drops quarantined rows from `claimPending`, so a poison row does not block the hot path. Recovery is by port method, not by SQL: `requeueQuarantined(aggregateId)` re-dispatches in insertion order with a fresh budget, `discardQuarantined(aggregateId)` drops the rows. Decode failures (payload schema mismatch) ride the same path — fix the schema, requeue, and they are re-dispatched. In the browser this is a user-facing surface (`QuarantinePanel`), so keep `maxAttempts` small enough that a genuinely broken change reaches the user rather than retrying silently for hours.
 - **Multi-worker safety (claim/lease)** — a row is locked within a single claim+select transaction and becomes invisible to other workers for the lease period. On worker crash, the row is re-claimable once the lease expires. Even with multiple workers running, the same row is not dispatched twice.
@@ -484,8 +484,8 @@ await pruneOutbox(container, { retentionMs: 7 * 86_400_000 }); // retain for 7 d
 
 Every error class extends the abstract base `CodedError<TCode extends string>` in `packages/core/src/lib/error.ts`. The base class owns the `code: TCode` field, a default `retryable: false` getter, and the abstract method `toSerialized()`. The base's return type is the structural `SerializedErrorBase & { kind: string }`, and each subclass narrows it via override to its own `kind`-tagged variant.
 
-`code` is a plain string. The per-class enums are deliberately collapsed (the domain enum plus the `SerializedErrorKind` assembled in presentation cover the classification we need). `SystemErrorCode` is kept because it is used for the runtime `retryable` decision.
+`code` is a plain string. There are no per-class code enums: the domain enum plus the `SerializedErrorKind` assembled in presentation cover the classification. `SystemErrorCode` exists because the runtime `retryable` decision reads it.
 
-`BusinessRuleError<TCode extends string = never>` defaults to `never`. Allowing an unparameterized `BusinessRuleError` would widen `code` to `string` at catch time, so we force the throw side to pass the domain's literal union. `isBusinessRuleError(...)` narrows to `BusinessRuleError<string>`.
+`BusinessRuleError<TCode extends string = never>` defaults to `never`. An unparameterized `BusinessRuleError` would widen `code` to `string` at catch time, so the throw side must pass the domain's literal union. `isBusinessRuleError(...)` narrows to `BusinessRuleError<string>`.
 
 Each error class declares its own `Serialized*Error` variant in the same file (`SerializedBusinessError` in domain, `SerializedNotFoundError` etc. in application) and returns that variant from `toSerialized()`. The presentation layer's `serializedError.ts` gathers all variants and assembles the `SerializedError` discriminated union; `errorDisplay.ts` maps a `kind` to a message. Adding a new error type does not require touching `serializeError` (it just calls `toSerialized()` structurally). Only the `SerializedError` union and `SerializedErrorKind` need to be appended in the presentation layer.

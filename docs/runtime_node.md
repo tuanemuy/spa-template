@@ -1,6 +1,6 @@
 # Runtime: the sync server (Node.js + libSQL)
 
-`apps/sync-server` is the only server in this template. It is a single Node process — Hono on `@hono/node-server`, backed by an embedded libSQL file — that does three things:
+`apps/sync-server` is the only server in this template. It is a single Node process — Hono on `@hono/node-server`, backed by an embedded libSQL file — that does four things:
 
 1. applies events pushed by replicas, serialised, assigning the monotonic `sync_seq`,
 2. serves snapshots to replicas that are catching up (`/sync/pull`) and streams commits to those that are connected (`/sync/ws`),
@@ -116,7 +116,7 @@ The `-wal` / `-shm` sidecars need not be copied; SQLite reconstructs them on the
 | setting | why |
 | --- | --- |
 | `journal_mode = WAL` | readers (`pull`) never block the single writer |
-| `foreign_keys = ON` | SQLite ships with enforcement off; keep it on so a future relation behaves |
+| `foreign_keys = ON` | SQLite ships with enforcement off; `todos.workspace_id → organization.id` relies on it |
 | busy timeout, 5000 ms (client option, not a PRAGMA) | the embedded driver reopens its connection per `transaction()`, so a `PRAGMA busy_timeout` on the first connection would not survive. Without the timeout two concurrent write transactions fail immediately with `SQLITE_BUSY` instead of serialising |
 
 ## Authentication and workspaces
@@ -139,7 +139,7 @@ Membership is read from the database on every request rather than trusted from t
 
 **Invitations are not emailed.** The template has no mail transport; `inviteMember` logs `[auth] invitation issued` with the path `/invite/<id>`, and the members page shows the same link for copying. The invitee signs in (or up) with the invited address and accepts at that URL. Wire `sendInvitationEmail` in `src/auth.ts` to a real transport when you have one.
 
-**Until then, the invitation URL plus the invited address is the credential.** Better Auth lets whoever is signed in with the invited email accept, and without a mail transport that email is never verified — anyone who knows both can sign up as the address and join. Hand the link over privately, and turn on `emailAndPassword.requireEmailVerification` (with `sendVerificationEmail`) once mail exists. Sign-up is open; `emailAndPassword.disableSignUp` closes it for deployments that onboard by invitation only.
+**Without a mail transport, the invitation URL plus the invited address is the credential.** Better Auth lets whoever is signed in with the invited email accept, and without a mail transport that email is never verified — anyone who knows both can sign up as the address and join. Hand the link over privately, and turn on `emailAndPassword.requireEmailVerification` (with `sendVerificationEmail`) once mail exists. Sign-up is open; `emailAndPassword.disableSignUp` closes it for deployments that onboard by invitation only.
 
 Everything Better Auth stores lives in the same libSQL file, in tables declared by drizzle in `packages/core/src/adapters/libsql/authSchema.ts`, so `pnpm db:generate` covers them. If you add a Better Auth plugin or a custom field, extend that file to match what `getAuthTables` from `better-auth/db` reports and regenerate.
 
@@ -248,5 +248,5 @@ SELECT count(*) FROM processed_events;                   -- dedupe table size
 - **No mail transport.** Invitations are logged and shown as links, not sent; password reset and email verification are not wired, so an invitation is only as private as its link and address (see *Authentication and workspaces*). `sendInvitationEmail` in `src/auth.ts` is the seam.
 - **One `sync_seq`, one `pruned_seq`.** Workspaces partition rows, not the counter, so a replica whose cursor predates a pruned tombstone bootstraps again even when that tombstone belonged to another workspace. Safe, occasionally more work than necessary.
 - **Single process only.** No clustering, no multi-process fan-out. See *Operational constraints*.
-- **Remote (Turso) mode is not exercised.** The client accepts a `libsql://` URL with `DATABASE_AUTH_TOKEN`, but nothing here covers replication or embedded-replica strategy. Treat it as experimental — and note that a remote database does not by itself make the server horizontally scalable, because seq assignment and the change hub stay in-process.
+- **Remote (Turso) mode is not exercised.** The client accepts a `libsql://` URL with `DATABASE_AUTH_TOKEN`, but nothing here covers replication or embedded-replica strategy, and no test exercises it. A remote database does not by itself make the server horizontally scalable, because seq assignment and the change hub stay in-process.
 - **No quarantine surface on the server.** A rejected event is the client's problem to display (`QuarantinePanel`); the server only logs and answers.
