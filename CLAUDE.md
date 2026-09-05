@@ -1,6 +1,6 @@
-# CLAUDE.md
+# Repository guidelines
 
-Guidance for Claude Code working in this repository. This file holds the rules that decide where code goes and what not to do; the design itself lives in `docs/` (see [Further reading](#further-reading)).
+Guidance for coding agents working in this repository. This file defines where code belongs and which patterns to avoid. The design lives in `docs/` (see [Further reading](#further-reading)).
 
 ## Principles
 
