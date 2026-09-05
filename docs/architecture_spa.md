@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-09-01)
 
-参考: `logs/20260901-how-is-linear-so-fast.md`
+参考: [How's Linear So Fast? A Technical Breakdown](https://performance.dev/how-is-linear-so-fast-a-technical-breakdown)
 
 ## 目的
 

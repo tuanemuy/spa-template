@@ -2,7 +2,7 @@
 
 A reference template for building a **local-first SPA** — IndexedDB as the browser-side source of truth, mutations applied locally and synced out of band — on a **DDD / Hexagonal architecture** foundation.
 
-> The design decisions behind this shape — and the migration from the previous TanStack Start (RSC + server functions) template it replaced — are recorded in [`docs/architecture_spa.md`](docs/architecture_spa.md).
+> The design decisions behind this shape are recorded in [`docs/architecture_spa.md`](docs/architecture_spa.md).
 
 The goal is to give you a worked example of:
 
@@ -10,7 +10,8 @@ The goal is to give you a worked example of:
 - mutations that run domain usecases in the browser inside one IndexedDB transaction (aggregate + outbox) and are applied optimistically first,
 - a strict inward dependency flow (`domain → application → adapters → presentation`),
 - side effects pushed to the boundary via port / adapter separation,
-- structured, layer-tagged error serialization across the stack.
+- structured, layer-tagged error serialization across the stack,
+- a load path that paints before any network round trip, and a keyboard-first UI whose shortcuts and ⌘K palette share one command registry.
 
 ## Features
 
@@ -19,6 +20,9 @@ The goal is to give you a worked example of:
 - **Hexagonal architecture + DDD** — Enforces a one-way dependency flow `domain → application → adapters → presentation`. Side effects are confined to the boundary via port / adapter separation.
 - **Outbox pattern + state-based sync** — Domain events are persisted in the same transaction as aggregate writes; the leader tab pushes them to the sync server, which applies them with the same pure `applyTodoEvent` and broadcasts one snapshot per aggregate stamped with a monotonic `sync_seq`. Replicas write the snapshot and re-fold their pending events on top, so every client converges without a conflict layer of its own.
 - **Auth and multi-user workspaces, without a network round trip on load** — Better Auth on the sync server (email + password, GitHub / Google, organizations as workspaces); the client reads a `localStorage` hint to pick the workspace database and paints from IndexedDB, and the session cookie is verified by the first sync request (`401` → sign in, `403` → pick another workspace, an answer for another user → sign in). Every sync request runs on an `Actor` resolved from session + membership and echoes that user back, the store is opened per workspace, and the local database per user and workspace.
+- **Keyboard-first** — One `Command` registry backs both the shortcuts and the ⌘K palette. Components register only the commands their current state makes meaningful, so the palette is context-aware by construction and never a second list to maintain. While a text field has focus only `whileTyping` commands fire.
+- **Fast to load** — `index.html` applies the stored theme and paints an app shell before any chunk arrives. Every route chunk is `modulepreload`ed, one variable font covers all weights, and a service worker precaches the shell so a second visit never waits on the network. Modern browsers only: no polyfills, no ES5.
+- **Disciplined motion** — Only `transform` and `opacity` animate, on short tokens (`--speed-quick` appearing, `--speed-exit` disappearing), and `prefers-reduced-motion` zeroes them.
 - **TypeScript / Biome / Vitest / fast-check** — Type checking with `tsgo`, lint and format via Biome, two-tier Vitest setup (unit / integration). The IndexedDB adapter is integration-tested in Node against `fake-indexeddb`.
 - **Structured error serialization** — Each layer carries its own `kind`-tagged serialized form; presentation composes the union structurally.
 
@@ -35,15 +39,19 @@ packages/
 apps/
 ├─ sync-server/       # @repo/sync-server — Hono sync server (push / pull / ws, Better Auth, serves dist/ in production)
 └─ web/               # @repo/web — the Vite + TanStack Router CSR app
+   ├─ index.html       # inline theme script + app-shell CSS: paints before any chunk arrives
+   ├─ vite/            # build-only preload plugin (modulepreload for route chunks, font preload)
    └─ app/
-      ├─ main.tsx      # boot: read the session hint, open IndexedDB, wire the container, render
+      ├─ main.tsx      # boot: register the service worker, read the session hint, open IndexedDB, wire the container, render
       ├─ auth/         # Better Auth client, session hint, sign-out sequence
       ├─ routes/       # TanStack Router (file-based); _authed/ guards on the hint
       ├─ store/        # TanStack DB collection, optimistic actions, live-query hooks
+      ├─ commands/     # one Command registry behind the shortcuts and the ⌘K palette
       ├─ components/
       ├─ sync/         # tab channel, leader lock, relay runner, status store
+      ├─ pwa/          # service-worker update store, behind a port
       ├─ presentation/ # input validation, error display
-      └─ styles/
+      └─ styles/       # tokens.css (palette + motion), theme.css, fonts.css
 docs/                 # implementation pattern examples + the local-first ADR
 spec/                 # entry point for the /spec workflow
 ```

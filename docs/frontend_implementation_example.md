@@ -63,13 +63,16 @@ apps/web/
     │   └── platform.ts           detectMac
     ├── components/
     │   ├── app/AppFrame          providers + global commands + palette + update prompt
+    │   ├── app/UpdatePrompt      banner + palette command while a new build is waiting
+    │   ├── auth/                 LoginForm, SignedIn, schema.ts
     │   ├── palette/              cmdk + Radix Dialog, pure search helpers
     │   ├── sync/                 SyncStatus, QuarantinePanel
-    │   ├── todo/                 TodoShell / TodoBoard / TodoItem / CreateTodoForm / schema.ts
+    │   ├── todo/                 TodoShell / TodoBoard / TodoItem / TodoListSkeleton / CreateTodoForm / schema.ts
+    │   ├── workspace/            WorkspacePicker, MembersPanel, InvitationCard
     │   └── ui/                   Kbd, Skeleton, RoutePendingFallback
     ├── pwa/                      updateStore (RegisterServiceWorker port) + context
     ├── presentation/             validator.ts, serializedError.ts, errorDisplay.ts
-    └── styles/                   tokens.css (palette + motion), theme.css, fonts.css
+    └── styles/                   index.css, tokens.css (palette + motion), theme.css, fonts.css
 ```
 
 ## Startup
