@@ -33,12 +33,11 @@ const ALICE = "alice";
 const BOB = "bob";
 
 /**
- * Phase 4 acceptance: two independent "browsers" (separate local
- * databases, buses and locks) joined only through an in-process sync
- * server, so a change made in one shows up in the other by way of push →
- * commit → broadcast → apply. Both act as members of one server-side
- * workspace; their local database names differ only because they share
- * one `fake-indexeddb`.
+ * Two independent "browsers" (separate local databases, buses and
+ * locks) joined only through an in-process sync server, so a change
+ * made in one shows up in the other by way of push → commit → broadcast
+ * → apply. Both act as members of one server-side workspace; their local
+ * database names differ only because they share one `fake-indexeddb`.
  */
 describe("sync round trip through the server", () => {
   let server: TestSyncServer;

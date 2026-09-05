@@ -11,13 +11,13 @@ import type { SyncChange, TodoSnapshot } from "./change";
  * then reports `outdated` and stops relaying until it has been reloaded
  * onto the new build.
  *
- * Version 2 added the workspace: every request names the workspace it
- * acts on in `X-Sync-Workspace` (query `workspace` on the socket), and
- * the session cookie identifies the user. The server answers `401`
- * without a session and `403` when the user is not a member.
+ * Every request names the workspace it acts on in `X-Sync-Workspace`
+ * (query `workspace` on the socket), and the session cookie identifies
+ * the user. The server answers `401` without a session and `403` when
+ * the user is not a member.
  *
- * Version 3 added the user echo: every answer names the user the session
- * resolved to (`X-Sync-User`; `userId` on the socket's `ready` frame).
+ * Every answer names the user the session resolved to (`X-Sync-User`;
+ * `userId` on the socket's `ready` frame).
  * The replica's local database belongs to one user and the cookie is
  * whatever the browser has — the echo is how the client notices that
  * the two disagree and treats the answer as `unauthorized`.

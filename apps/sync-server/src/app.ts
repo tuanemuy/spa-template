@@ -83,10 +83,9 @@ const CLOSE_NOT_A_MEMBER = 4403;
  * socket's `ready` frame) so a replica can tell that the cookie belongs
  * to someone other than the user its local database belongs to.
  *
- * Validation is layered as the ADR prescribes: the envelope is checked
- * here (`400` refuses the whole request), each event's shape and domain
- * invariants are checked by the applier (`rejected` for that event
- * only).
+ * Validation is layered: the envelope is checked here (`400` refuses
+ * the whole request), each event's shape and domain invariants are
+ * checked by the applier (`rejected` for that event only).
  */
 export function createSyncApp(deps: SyncAppDeps): Hono {
   const { container, hub } = deps;

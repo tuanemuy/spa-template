@@ -113,9 +113,9 @@ export const DEFAULT_BATCH_SIZE = 100;
 // "not now"), so give them a few backed-off rounds before quarantining
 // the aggregate and asking the user what to do.
 export const DEFAULT_MAX_ATTEMPTS = 5;
-export const DEFAULT_LEASE_MS = 5 * 60 * 1000; // 5 min
+export const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 export const DEFAULT_MAX_ITERATIONS = 10;
-const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1h ceiling
+const MAX_BACKOFF_MS = 60 * 60 * 1000;
 
 // Exponential backoff with a 30s base and a 1h cap. `attempts` is
 // 1-based (the value after the increment in `planFailure`). Schedule:

@@ -68,7 +68,7 @@ function makeContainer(overrides: Partial<RelayContainer>): RelayContainer {
 describe("pruneOutbox", () => {
   it("computes the cutoff as clock.now() - retentionMs and forwards it to the repository", async () => {
     const now = new Date("2026-04-27T12:00:00Z");
-    const retentionMs = 7 * 24 * 60 * 60 * 1000; // 7 days
+    const retentionMs = 7 * 24 * 60 * 60 * 1000;
     let received: Date | undefined;
     const outboxRepository = makeStubOutboxRepository({
       deleted: 3,

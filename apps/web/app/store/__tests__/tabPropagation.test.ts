@@ -27,9 +27,8 @@ afterEach(async () => {
 
 /**
  * Two full runtimes ("tabs") over one workspace database, joined by the
- * fake bus and lock. This is the Phase 3 acceptance check: a mutation in
- * one tab shows up in the other tab's read model without either touching
- * the network.
+ * fake bus and lock: a mutation in one tab shows up in the other tab's
+ * read model without either touching the network.
  */
 async function openTabs(): Promise<[AppRuntime, AppRuntime]> {
   sequence += 1;

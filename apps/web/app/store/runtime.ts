@@ -80,12 +80,11 @@ export type BootstrapRuntimeOptions = Readonly<{
 }>;
 
 /**
- * Startup, steps 2–7 of the sequence in `docs/architecture_spa.md`: open
- * the workspace database, wire the container, pull the initial snapshot
- * if this replica has never synced (a cursor means "we have something to
- * show" and skips the network entirely), create the read model that
- * hydrates from the local store, then join the tab channel and queue for
- * leadership. A first start that cannot reach the server proceeds with
+ * Startup: open the workspace database, wire the container, pull the
+ * initial snapshot if this replica has never synced (a cursor means "we
+ * have something to show" and skips the network entirely), create the
+ * read model that hydrates from the local store, then join the tab
+ * channel and queue for leadership. A first start that cannot reach the server proceeds with
  * an empty store; the leader bootstraps once the server is reachable.
  * A first start the server refuses (`401` / `403`) also proceeds with an
  * empty store and reports it in the status, so the route guard can send
