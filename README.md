@@ -56,7 +56,7 @@ docs/                 # implementation pattern examples + the local-first ADR
 spec/                 # entry point for the /spec workflow
 ```
 
-For the deeper rationale, see [`CLAUDE.md`](CLAUDE.md) and [`docs/architecture_spa.md`](docs/architecture_spa.md). For the code-level patterns:
+For the deeper rationale, see [`AGENTS.md`](AGENTS.md) and [`docs/architecture_spa.md`](docs/architecture_spa.md). For the code-level patterns:
 
 - [`docs/frontend_implementation_example.md`](docs/frontend_implementation_example.md) — the browser runtime: read model, optimistic mutations, routes, commands, load path
 - [`docs/backend_implementation_example.md`](docs/backend_implementation_example.md) — domain, usecases, unit of work, outbox, adapters

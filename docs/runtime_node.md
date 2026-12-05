@@ -157,7 +157,7 @@ The sync endpoints live under `/sync` and sit behind the three guards above; the
 
 Per-event `kind` on push: `applied`, `noop` (already in `processed_events`, or the event changes nothing), `retryable { reason }` (the aggregate's `created` has not arrived, or a storage conflict), `rejected { reason, change }` (a domain invariant or a malformed event — final, and carrying the server's current view of the aggregate so the client can roll back onto it).
 
-Validation is three-layered, as `CLAUDE.md` describes: an envelope violation is `400` for the whole request; a malformed event is `rejected(validation)` for that event alone; a `BusinessRuleError` is `rejected(business)`. Unknown `/sync/*` and `/api/*` paths answer `404`; an unhandled throw is logged and answered `500`.
+Validation is three-layered, as `AGENTS.md` describes: an envelope violation is `400` for the whole request; a malformed event is `rejected(validation)` for that event alone; a `BusinessRuleError` is `rejected(business)`. Unknown `/sync/*` and `/api/*` paths answer `404`; an unhandled throw is logged and answered `500`.
 
 An event that names an aggregate of another workspace is `retryable(AGGREGATE_MISSING)` (a rename) or `retryable` after a refused write (a `created` on a taken id): the store is opened per workspace, so foreign rows read as unknown and cannot be written, and a `rejected` answer never carries another workspace's snapshot.
 
