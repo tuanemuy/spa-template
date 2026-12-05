@@ -2,7 +2,7 @@
 
 The Todo domain implementation is the canonical example. A new domain follows the same structure.
 
-> For principles and abstract concepts, see `CLAUDE.md`. This document is a collection of copy-and-adapt patterns for "how to actually write the code".
+> For principles and abstract concepts, see `AGENTS.md`. This document is a collection of copy-and-adapt patterns for "how to actually write the code".
 
 ## File Layout
 
@@ -439,7 +439,7 @@ One tick is claim → decode → dispatch → finalize, and everything between t
 
 ### Delivery contract (pitfalls the consumer implementation must guard against)
 
-The Outbox operates with **at-least-once delivery**, and rows are **ordered by insertion and scheduled per aggregate** (CLAUDE.md, key concepts). Write the consumer on that premise. This section lists what the implementation must guard against.
+The Outbox operates with **at-least-once delivery**, and rows are **ordered by insertion and scheduled per aggregate** (AGENTS.md, key concepts). Write the consumer on that premise. This section lists what the implementation must guard against.
 
 - **At-least-once (the same event arrives two or more times)** — the relay worker operates in the order "dispatch succeeds → update the outbox row's `processed_at`". If dispatch goes through but the process dies just before the update, the same event is re-dispatched in the next round. Write the consumer so that **processing the same event N times produces the same result**, either via `event.id`-based dedupe (a processed-id table / unique index) or a natural-key upsert. Code that assumes "trigger a side effect exactly once" (the "fire-and-forget" of external sends, billing, notifications) will duplicate the moment at-most-once breaks.
   - The sync server is the worked example: `applyPushedEvent` checks `processed_events` and records the event id inside the same transaction that applies the event, so a redelivered event is a `noop` and the stamp can never outlive a rolled-back apply. A consumer keeps the same shape — stamp and side effect in one transaction.
