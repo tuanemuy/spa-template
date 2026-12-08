@@ -2,7 +2,7 @@
 
 Implementation patterns for the browser runtime: a CSR SPA (Vite + TanStack Router + React 19) whose source of truth is IndexedDB.
 
-> For principles and abstract concepts, see `CLAUDE.md`; for the decisions behind this design, `docs/architecture_spa.md`. This document is a collection of copy-and-adapt patterns for "how to actually write the code". `apps/web/app/components/todo/` is the worked example every section points at.
+> For principles and abstract concepts, see `AGENTS.md`; for the decisions behind this design, `docs/architecture_spa.md`. This document is a collection of copy-and-adapt patterns for "how to actually write the code". `apps/web/app/components/todo/` is the worked example every section points at.
 
 ## Basic design principles
 
